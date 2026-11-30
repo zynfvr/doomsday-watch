@@ -4,7 +4,7 @@ Each check counts, per date: shows listed, and shows bookable. The latest count 
 previous one, then replaces it. On Vercel, api/check.py runs this and keeps the counts in Redis.
 
   python watch.py --dry-run  print the message, send nothing, save nothing
-  python watch.py --test     only send a test WhatsApp (needs the WHATSAPP_* settings)
+  python watch.py --test     only send a test WhatsApp (needs INOUT_KEY)
 """
 import datetime as dt
 import json
@@ -27,9 +27,9 @@ CINEMAS = []  # [] = all in Chennai, or parts of names, e.g. ["Palazzo", "Sathya
 BOOKABLE = {1: "Available", 2: "Filling fast"}
 GONE_AFTER = 2  # checks in a row a show must be missing before it counts as removed
 FAILS_BEFORE_ALERT = 3
-GRAPH = os.environ.get("WHATSAPP_GRAPH_VERSION", "v25.0")
-TEMPLATE, TEMPLATE_LANG = "doomsday_alert", "en"  # body: one variable, see WHATSAPP-TEMPLATE.md
-ALIVE_HOUR = 10  # daily "still alive" message, from this hour IST
+INOUT = "https://api.inout.bot/send"
+SMALL_PER_DAY = 3  # messages a day about fewer than BIG_REOPEN seats, so leftovers can't use up the balance
+LOW_BALANCE = 4
 COOLDOWN_MIN = 30  # a seat held and released must not message every check...
 BIG_REOPEN = 10  # ...unless at least this many seats are free
 DISTRICT = "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-chennai-MV176735"
@@ -275,51 +275,36 @@ def message(before, after, new, opened, shows):
     return "\n".join(out)
 
 
-def flat(text, limit=900):
-    """A WhatsApp template variable may not hold line breaks, tabs or long runs of spaces."""
-    parts = [" ".join(x.split()) for x in text.replace("*", "").split("\n")]
-    out = " | ".join(x for x in parts if x)
-    return out if len(out) <= limit else out[:limit - 3].rstrip() + "..."
-
-
 def send(text):
-    """WhatsApp through Meta's official API, from Meta's test number, to the numbers in WHATSAPP_TO
-    (one, or several with commas; Meta's test number allows 5). Fails only if nobody could be reached,
-    so one bad number neither blocks the rest nor repeats their message."""
-    need = ("WHATSAPP_TOKEN", "WHATSAPP_PHONE_ID", "WHATSAPP_TO")
-    missing = [n for n in need if not os.environ.get(n)]
-    if missing:
-        raise SystemExit("Settings missing: " + ", ".join(missing))
-    people = [n for n in (re.sub(r"\D", "", x) for x in os.environ["WHATSAPP_TO"].split(",")) if n]
-    problems = [p for p in (send_one(n, flat(text)) for n in people) if p]
-    if len(problems) == len(people):
-        raise SystemExit(problems[0] if problems else "WHATSAPP_TO holds no number")
-    print(f"WhatsApp accepted by Meta for {len(people) - len(problems)} of {len(people)}.", *problems)
+    """WhatsApp through InOut.bot, which only messages the number its key belongs to. INOUT_KEY may hold
+    several keys with commas (each person gets their own). Fails only if nobody could be reached,
+    so one bad key neither blocks the rest nor repeats their message."""
+    keys = [k.strip() for k in os.environ.get("INOUT_KEY", "").split(",") if k.strip()]
+    if not keys:
+        raise SystemExit("Settings missing: INOUT_KEY")
+    problems = [p for p in (send_one(k, text) for k in keys) if p]
+    if len(problems) == len(keys):
+        raise SystemExit(problems[0])
+    print(f"WhatsApp accepted for {len(keys) - len(problems)} of {len(keys)}.", *problems)
 
 
-def send_one(number, text):
-    """Return None, or what went wrong. Never holds the token or the number."""
-    body = {
-        "messaging_product": "whatsapp", "to": number, "type": "template",
-        "template": {
-            "name": TEMPLATE, "language": {"code": TEMPLATE_LANG},
-            "components": [{"type": "body", "parameters": [{"type": "text", "text": text}]}],
-        },
-    }
-    url = f"https://graph.facebook.com/{GRAPH}/{os.environ['WHATSAPP_PHONE_ID'].strip()}/messages"
-    req = urllib.request.Request(url, json.dumps(body).encode(), {
-        "Content-Type": "application/json", "Authorization": "Bearer " + os.environ["WHATSAPP_TOKEN"].strip()})
+def send_one(key, text):
+    """Return None, or what went wrong. Never holds the key or the phone number (the reply has the number)."""
+    text = text if len(text) <= 1500 else text[:1497].rstrip() + "..."
+    req = urllib.request.Request(INOUT, json.dumps({"message": text, "type": "alarm_notification"}).encode(), {
+        "Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": "doomsday-watch/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as res:
-            json.load(res)["messages"][0]["id"]
+            reply = json.load(res)
+        ok, balance = str(reply.get("sent_result", "")).lower() == "success", reply.get("balance")
     except urllib.error.HTTPError as e:
-        try:
-            code = json.load(e)["error"]["code"]
-        except (ValueError, KeyError, TypeError):
-            code = "unknown"
-        return f"Meta refused the WhatsApp (HTTP {e.code}, error code {code})."
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
-        return f"Could not send through Meta ({type(e).__name__})."
+        return f"InOut.bot refused the message (HTTP {e.code})."
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        return f"Could not send through InOut.bot ({type(e).__name__})."
+    if not ok:
+        return "InOut.bot answered but did not send the message."
+    if str(balance).isdigit():
+        print(f"Messages left: {balance}" + (" (LOW: top up)" if int(balance) <= LOW_BALANCE else ""))
     return None
 
 
@@ -349,20 +334,25 @@ def run(state):
                                + count_lines(None, count(mine)) + ["", f"*Bookable now ({len(bookable)})*"]
                                + listing(bookable, shows)))
         new = [k for k in new if k not in mine]
+    today = dt.datetime.now(IST).date().isoformat()
+    small = state.get("small") or {}
+    if small.get("day") != today:
+        small = {"day": today, "sent": 0}
+    if opened and not new and all((shows[k].get("seats") or BIG_REOPEN) < BIG_REOPEN for k in opened):
+        if small["sent"] < SMALL_PER_DAY:
+            small = {**small, "sent": small["sent"] + 1}
+        else:
+            print(f"Not messaged, daily limit for small openings: {len(opened)}")
+            for k in opened:
+                shows[k]["told"] = False
+            opened = []
     if new or opened:
         texts.append(message(before, after, new, opened, shows))
     down = [n for n in SOURCES if fails[n] == FAILS_BEFORE_ALERT]
     if down:
         texts.append(f"Doomsday watcher: I can't read {' or '.join(down)} ({FAILS_BEFORE_ALERT} checks in a row failed).")
 
-    local = dt.datetime.now(IST)
-    alive, today = state.get("alive"), local.date().isoformat()
-    if alive != today and local.hour >= ALIVE_HOUR:
-        if not texts:
-            texts.append("\n".join(["Doomsday watcher: still alive."] + count_lines(None, after)
-                                   + [f"Cannot read right now: {', '.join(errors)}"] * bool(errors)))
-        alive = today
-    return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)), "alive": alive}, texts
+    return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)), "small": small}, texts
 
 
 def over():
@@ -378,7 +368,7 @@ def main():
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     state, texts = run(state)
     if "--dry-run" in sys.argv:
-        return print("\n--- message ---\n" + (flat("\n".join(texts)) or "(no message: nothing opened)"))
+        return print("\n--- message ---\n" + ("\n".join(texts) or "(no message: nothing opened)"))
     if texts:
         send("\n".join(texts))  # if this fails the old state stays, so the next check tries again
     else:

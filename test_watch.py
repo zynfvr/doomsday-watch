@@ -114,66 +114,77 @@ class Watch(unittest.TestCase):
         self.assertEqual([len(self.check(RuntimeError("x"))) for _ in range(5)], [0, 0, 1, 0, 0])
         self.assertEqual(self.check({"a": show()}), [])
 
-    def test_alive_once_a_day_and_not_before_ten(self):
-        self.check({"a": show()}, hour=3)
-        self.assertEqual(self.check({"a": show()}, hour=9), [])
-        self.assertIn("still alive", self.check({"a": show()}, hour=10)[0])
-        self.assertEqual(self.check({"a": show()}, hour=11), [])
-        self.assertIn("still alive", self.check({"a": show()}, hour=10, day=1, month=12)[0])
+    def test_small_openings_are_limited_per_day_but_big_ones_are_not(self):
+        sent = 0
+        self.check({}, {"r": show(False, O, "EGA", 0)})
+        for _ in range(6):
+            sent += len(self.check({}, {"r": show(True, O, "EGA", 2)}, minutes=60))
+            self.check({}, {"r": show(False, O, "EGA", 0)})
+        self.assertEqual(sent, watch.SMALL_PER_DAY)
+        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 40)}, minutes=60)), 1)
+        self.check({}, {"r": show(False, O, "EGA", 0)})
+        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 2)}, minutes=60, day=1, month=12)), 1)
+        self.assertEqual(len(self.check({"p": show()}, {"r": show(True, O, "EGA", 2)})), 1)  # a new show always gets through
 
 
-ENV = {"WHATSAPP_TOKEN": "SECRETTOKEN", "WHATSAPP_PHONE_ID": "111", "WHATSAPP_TO": "+91 98765 43210"}
+def reply(body):
+    r = mock.MagicMock()
+    r.__enter__.return_value = io.BytesIO(json.dumps(body).encode())
+    return r
 
 
 class Send(unittest.TestCase):
-    def test_request_and_single_line(self):
-        seen = []
-        reply = mock.MagicMock()
-        reply.__enter__.return_value = io.BytesIO(b'{"messages":[{"id":"x"}]}')
-        with mock.patch.dict("os.environ", ENV), contextlib.redirect_stdout(io.StringIO()), \
-                mock.patch.object(watch.urllib.request, "urlopen", side_effect=lambda r, **k: seen.append(r) or reply):
-            watch.send("*One*\n\nTwo\tx    y\n" + "z" * 2000)
-        body = json.loads(seen[0].data)
-        text = body["template"]["components"][0]["parameters"][0]["text"]
-        self.assertEqual(body["to"], "919876543210")
-        self.assertTrue(text.startswith("One | Two x y | zzz"))
-        self.assertLessEqual(len(text), 900)
-        self.assertNotRegex(text, r"[\n\t]|    ")
-
-    def test_several_people_and_one_bad_number(self):
-        seen = []
+    def send(self, keys, answers):
+        """answers: one per request, a dict to return or an exception to raise. Returns (requests, printed)."""
+        seen, out, answers = [], io.StringIO(), iter(answers)
 
         def post(req, **k):
-            seen.append(json.loads(req.data)["to"])
-            if seen[-1] == "912":
-                raise watch.urllib.error.HTTPError("x", 400, "x", {}, io.BytesIO(b'{"error":{"code":131030}}'))
-            reply = mock.MagicMock()
-            reply.__enter__.return_value = io.BytesIO(b'{"messages":[{"id":"x"}]}')
-            return reply
+            seen.append(req)
+            a = next(answers)
+            if isinstance(a, Exception):
+                raise a
+            return reply(a)
 
-        with mock.patch.object(watch.urllib.request, "urlopen", post), contextlib.redirect_stdout(io.StringIO()):
-            with mock.patch.dict("os.environ", {**ENV, "WHATSAPP_TO": "+91 1, 912,"}):
-                watch.send("hi")
-            self.assertEqual(seen, ["911", "912"])
-            with mock.patch.dict("os.environ", {**ENV, "WHATSAPP_TO": "912"}), self.assertRaises(SystemExit):
-                watch.send("hi")
+        with mock.patch.dict("os.environ", {"INOUT_KEY": keys}), contextlib.redirect_stdout(out), \
+                mock.patch.object(watch.urllib.request, "urlopen", post):
+            try:
+                watch.send("Hi\nthere")
+                failed = ""
+            except SystemExit as e:
+                failed = str(e)
+        return seen, out.getvalue(), failed
 
-    def test_secrets_never_printed(self):
-        out = io.StringIO()
-        err = watch.urllib.error.HTTPError("https://x", 401, "SECRETTOKEN", {}, io.BytesIO(
-            b'{"error":{"code":190,"message":"bad SECRETTOKEN 919876543210"}}'))
-        with mock.patch.dict("os.environ", ENV), contextlib.redirect_stdout(out), \
-                mock.patch.object(watch.urllib.request, "urlopen", side_effect=err):
-            with self.assertRaises(SystemExit) as e:
-                watch.send("hi")
-        said = str(e.exception) + out.getvalue()
-        self.assertIn("190", said)
-        self.assertNotIn("SECRETTOKEN", said)
-        self.assertNotIn("9876543210", said)
+    OK = {"phone": "919876543210", "sent_result": "Success", "balance": "10"}
+
+    def test_request(self):
+        seen, out, failed = self.send("SECRETKEY", [self.OK])
+        self.assertEqual(failed, "")
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer SECRETKEY")
+        self.assertNotIn("SECRETKEY", seen[0].full_url)
+        self.assertEqual(json.loads(seen[0].data)["message"], "Hi\nthere")
+        self.assertIn("Messages left: 10", out)
+        self.assertNotIn("9876543210", out)
+
+    def test_low_balance_is_flagged(self):
+        self.assertIn("LOW", self.send("k", [{**self.OK, "balance": 3}])[1])
+
+    def test_not_sent_counts_as_failure(self):
+        self.assertIn("did not send", self.send("k", [{**self.OK, "sent_result": "Failed"}])[2])
+        self.assertIn("INOUT_KEY", self.send(" ", [])[2])
+
+    def test_several_people_and_one_bad_key(self):
+        bad = watch.urllib.error.HTTPError("x", 410, "SECRET", {}, io.BytesIO(b"SECRET"))
+        seen, out, failed = self.send("a, SECRET,", [self.OK, bad])
+        self.assertEqual((len(seen), failed), (2, ""))
+        self.assertIn("1 of 2", out)
+        self.assertNotIn("SECRET", out)
+        failed = self.send("SECRET", [bad])[2]
+        self.assertIn("410", failed)
+        self.assertNotIn("SECRET", failed)
 
     def test_long_alert_keeps_places_and_link(self):
         shows = {str(i): {**show(True, O, f"Cinema {i} (4K | Sofa), Area, Chennai"), "date": "2026-12-17"} for i in range(15)}
-        text = watch.flat(watch.message({}, watch.count(shows), list(shows), [], shows))
+        text = watch.message({}, watch.count(shows), list(shows), [], shows)[:1500]
         self.assertIn(watch.DISTRICT, text)
         self.assertIn("Cinema 14, Area", text)
 
