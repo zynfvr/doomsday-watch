@@ -288,17 +288,32 @@ def send(text):
     print(f"WhatsApp accepted for {len(keys) - len(problems)} of {len(keys)}.", *problems)
 
 
+def why(error):
+    """A reason in our own words: their reply can repeat the key, so it is never printed."""
+    try:
+        said = error.read().decode("utf-8", "replace").lower()
+    except (OSError, AttributeError):
+        return ""
+    for word, reason in (("authentication", "key not accepted"), ("balance", "no messages left"),
+                         ("window", "bot needs a message from you first")):
+        if word in said:
+            return ", " + reason
+    return ", other reason"
+
+
 def send_one(key, text):
     """Return None, or what went wrong. Never holds the key or the phone number (the reply has the number)."""
     text = text if len(text) <= 1500 else text[:1497].rstrip() + "..."
-    req = urllib.request.Request(INOUT, json.dumps({"message": text, "type": "alarm_notification"}).encode(), {
-        "Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": "doomsday-watch/1.0"})
+    # Documented GET form. Their Bearer form looked unreliable (2026-11-30: it echoed back a cut-off key).
+    # The key is in this URL, so the URL must never be printed.
+    query = urllib.parse.urlencode({"apikey": key, "message": text, "type": "alarm_notification"})
+    req = urllib.request.Request(f"{INOUT}?{query}", headers={"User-Agent": "doomsday-watch/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as res:
             reply = json.load(res)
         ok, balance = str(reply.get("sent_result", "")).lower() == "success", reply.get("balance")
     except urllib.error.HTTPError as e:
-        return f"InOut.bot refused the message (HTTP {e.code})."
+        return f"InOut.bot refused the message (HTTP {e.code}{why(e)})."
     except (OSError, ValueError, AttributeError, TypeError) as e:
         return f"Could not send through InOut.bot ({type(e).__name__})."
     if not ok:

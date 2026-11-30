@@ -159,9 +159,9 @@ class Send(unittest.TestCase):
     def test_request(self):
         seen, out, failed = self.send("SECRETKEY", [self.OK])
         self.assertEqual(failed, "")
-        self.assertEqual(seen[0].get_header("Authorization"), "Bearer SECRETKEY")
-        self.assertNotIn("SECRETKEY", seen[0].full_url)
-        self.assertEqual(json.loads(seen[0].data)["message"], "Hi\nthere")
+        sent = cloud.parse_qs(cloud.urlparse(seen[0].full_url).query)
+        self.assertEqual((sent["apikey"], sent["message"]), (["SECRETKEY"], ["Hi\nthere"]))
+        self.assertNotIn("SECRETKEY", out)
         self.assertIn("Messages left: 10", out)
         self.assertNotIn("9876543210", out)
 
@@ -173,13 +173,15 @@ class Send(unittest.TestCase):
         self.assertIn("INOUT_KEY", self.send(" ", [])[2])
 
     def test_several_people_and_one_bad_key(self):
-        bad = watch.urllib.error.HTTPError("x", 410, "SECRET", {}, io.BytesIO(b"SECRET"))
+        bad = watch.urllib.error.HTTPError("x", 410, "SECRET", {}, io.BytesIO(b'{"error":{"message":"Wrong Authentication SECRET"}}'))
         seen, out, failed = self.send("a, SECRET,", [self.OK, bad])
         self.assertEqual((len(seen), failed), (2, ""))
         self.assertIn("1 of 2", out)
         self.assertNotIn("SECRET", out)
         failed = self.send("SECRET", [bad])[2]
         self.assertIn("410", failed)
+        self.assertIn("key not accepted", self.send("SECRET", [watch.urllib.error.HTTPError(
+            "x?apikey=SECRET", 410, "SECRET", {}, io.BytesIO(b"Wrong Authentication SECRET"))])[2])
         self.assertNotIn("SECRET", failed)
 
     def test_long_alert_keeps_places_and_link(self):
