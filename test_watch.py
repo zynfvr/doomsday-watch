@@ -140,6 +140,24 @@ class Send(unittest.TestCase):
         self.assertLessEqual(len(text), 900)
         self.assertNotRegex(text, r"[\n\t]|    ")
 
+    def test_several_people_and_one_bad_number(self):
+        seen = []
+
+        def post(req, **k):
+            seen.append(json.loads(req.data)["to"])
+            if seen[-1] == "912":
+                raise watch.urllib.error.HTTPError("x", 400, "x", {}, io.BytesIO(b'{"error":{"code":131030}}'))
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = io.BytesIO(b'{"messages":[{"id":"x"}]}')
+            return reply
+
+        with mock.patch.object(watch.urllib.request, "urlopen", post), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict("os.environ", {**ENV, "WHATSAPP_TO": "+91 1, 912,"}):
+                watch.send("hi")
+            self.assertEqual(seen, ["911", "912"])
+            with mock.patch.dict("os.environ", {**ENV, "WHATSAPP_TO": "912"}), self.assertRaises(SystemExit):
+                watch.send("hi")
+
     def test_secrets_never_printed(self):
         out = io.StringIO()
         err = watch.urllib.error.HTTPError("https://x", 401, "SECRETTOKEN", {}, io.BytesIO(

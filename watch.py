@@ -283,24 +283,32 @@ def flat(text, limit=900):
 
 
 def send(text):
-    """WhatsApp through Meta's official API, from Meta's test number, to my number only."""
+    """WhatsApp through Meta's official API, from Meta's test number, to the numbers in WHATSAPP_TO
+    (one, or several with commas; Meta's test number allows 5). Fails only if nobody could be reached,
+    so one bad number neither blocks the rest nor repeats their message."""
     need = ("WHATSAPP_TOKEN", "WHATSAPP_PHONE_ID", "WHATSAPP_TO")
     missing = [n for n in need if not os.environ.get(n)]
     if missing:
         raise SystemExit("Settings missing: " + ", ".join(missing))
+    people = [n for n in (re.sub(r"\D", "", x) for x in os.environ["WHATSAPP_TO"].split(",")) if n]
+    problems = [p for p in (send_one(n, flat(text)) for n in people) if p]
+    if len(problems) == len(people):
+        raise SystemExit(problems[0] if problems else "WHATSAPP_TO holds no number")
+    print(f"WhatsApp accepted by Meta for {len(people) - len(problems)} of {len(people)}.", *problems)
+
+
+def send_one(number, text):
+    """Return None, or what went wrong. Never holds the token or the number."""
     body = {
-        "messaging_product": "whatsapp",
-        "to": re.sub(r"\D", "", os.environ["WHATSAPP_TO"]),
-        "type": "template",
+        "messaging_product": "whatsapp", "to": number, "type": "template",
         "template": {
             "name": TEMPLATE, "language": {"code": TEMPLATE_LANG},
-            "components": [{"type": "body", "parameters": [{"type": "text", "text": flat(text)}]}],
+            "components": [{"type": "body", "parameters": [{"type": "text", "text": text}]}],
         },
     }
     url = f"https://graph.facebook.com/{GRAPH}/{os.environ['WHATSAPP_PHONE_ID'].strip()}/messages"
     req = urllib.request.Request(url, json.dumps(body).encode(), {
         "Content-Type": "application/json", "Authorization": "Bearer " + os.environ["WHATSAPP_TOKEN"].strip()})
-    # Never print the request or Meta's full reply: they hold the token or the phone number.
     try:
         with urllib.request.urlopen(req, timeout=30) as res:
             json.load(res)["messages"][0]["id"]
@@ -309,10 +317,10 @@ def send(text):
             code = json.load(e)["error"]["code"]
         except (ValueError, KeyError, TypeError):
             code = "unknown"
-        raise SystemExit(f"Meta refused the WhatsApp (HTTP {e.code}, error code {code}).") from None
+        return f"Meta refused the WhatsApp (HTTP {e.code}, error code {code})."
     except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
-        raise SystemExit(f"Could not send through Meta ({type(e).__name__}).") from None
-    print("WhatsApp accepted by Meta.")
+        return f"Could not send through Meta ({type(e).__name__})."
+    return None
 
 
 def save(state):
