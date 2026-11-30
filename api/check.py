@@ -41,7 +41,7 @@ def allowed(header):
 def check(test=False):
     """Return (HTTP status, short text). The text never holds secrets."""
     if test:
-        watch.send("Doomsday watcher test: this WhatsApp works.")
+        watch.send(watch.sample())
         return 200, "test sent"
     if watch.over():
         return 200, "finished: the last date has passed"

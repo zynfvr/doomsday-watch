@@ -288,6 +288,32 @@ def send(text):
     print(f"WhatsApp accepted for {len(keys) - len(problems)} of {len(keys)}.", *problems)
 
 
+def flat(text, limit=900):
+    """InOut.bot puts the text in a WhatsApp template, where line breaks, tabs and long gaps are not allowed."""
+    parts = [" ".join(x.split()) for x in text.replace("*", "").split("\n")]
+    out = " | ".join(x for x in parts if x)
+    return out if len(out) <= limit else out[:limit - 3].rstrip() + "..."
+
+
+BAD_WORDS = ("fail", "error", "invalid", "denied", "expired", "not sent", "unsuccess", "reject", "unauthor")
+
+
+def read_reply(body):
+    """(sent?, messages left) from a 200 reply. The docs show sent_result "Success", but real messages
+    arrived with another value (2026-11-30), so a 200 counts as sent unless the reply says otherwise.
+    The values are never printed: they can hold the phone number or a message id made from it."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return not any(w in body.lower() for w in BAD_WORDS), None
+    if not isinstance(data, dict):
+        return True, None
+    result = data.get("sent_result")
+    if "error" in data or result is False or any(w in json.dumps(result).lower() for w in BAD_WORDS):
+        return False, None
+    return True, data.get("balance")
+
+
 def why(error):
     """A reason in our own words: their reply can repeat the key, so it is never printed."""
     try:
@@ -303,18 +329,17 @@ def why(error):
 
 def send_one(key, text):
     """Return None, or what went wrong. Never holds the key or the phone number (the reply has the number)."""
-    text = text if len(text) <= 1500 else text[:1497].rstrip() + "..."
+    text = flat(text)
     # Documented GET form. Their Bearer form looked unreliable (2026-11-30: it echoed back a cut-off key).
     # The key is in this URL, so the URL must never be printed.
     query = urllib.parse.urlencode({"apikey": key, "message": text, "type": "alarm_notification"})
     req = urllib.request.Request(f"{INOUT}?{query}", headers={"User-Agent": "doomsday-watch/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as res:
-            reply = json.load(res)
-        ok, balance = str(reply.get("sent_result", "")).lower() == "success", reply.get("balance")
+            ok, balance = read_reply(res.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         return f"InOut.bot refused the message (HTTP {e.code}{why(e)})."
-    except (OSError, ValueError, AttributeError, TypeError) as e:
+    except (OSError, ValueError) as e:
         return f"Could not send through InOut.bot ({type(e).__name__})."
     if not ok:
         return "InOut.bot answered but did not send the message."
@@ -370,6 +395,14 @@ def run(state):
     return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)), "small": small}, texts
 
 
+def sample():
+    """A test message as long as a real alert, so the test proves real alerts can get through."""
+    shows = {str(i): {"source": n, "date": DATES[0], "cinema": f"Test Cinema {i}, Chennai", "time": "04:50 PM",
+                      "lang": "English", "bookable": True, "note": "TEST, not real", "seats": 99}
+             for i, n in enumerate(list(SOURCES) * 4)}
+    return "TEST ONLY, nothing opened.\n" + message({}, count(shows), [], list(shows), shows)
+
+
 def over():
     return dt.datetime.now(IST).date().isoformat() > DATES[-1]
 
@@ -377,7 +410,7 @@ def over():
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     if "--test" in sys.argv:
-        return send("Doomsday watcher test: this WhatsApp works.")
+        return send(sample())
     if over():
         return print("The last date has passed, nothing to watch.")
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}

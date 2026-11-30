@@ -160,7 +160,7 @@ class Send(unittest.TestCase):
         seen, out, failed = self.send("SECRETKEY", [self.OK])
         self.assertEqual(failed, "")
         sent = cloud.parse_qs(cloud.urlparse(seen[0].full_url).query)
-        self.assertEqual((sent["apikey"], sent["message"]), (["SECRETKEY"], ["Hi\nthere"]))
+        self.assertEqual((sent["apikey"], sent["message"]), (["SECRETKEY"], ["Hi | there"]))
         self.assertNotIn("SECRETKEY", out)
         self.assertIn("Messages left: 10", out)
         self.assertNotIn("9876543210", out)
@@ -171,6 +171,22 @@ class Send(unittest.TestCase):
     def test_not_sent_counts_as_failure(self):
         self.assertIn("did not send", self.send("k", [{**self.OK, "sent_result": "Failed"}])[2])
         self.assertIn("INOUT_KEY", self.send(" ", [])[2])
+
+    def test_unknown_result_word_counts_as_sent_but_bad_ones_do_not(self):
+        for good in ("Success", "accepted", "wamid.ABC", True, None, {"id": "x"}):
+            self.assertTrue(watch.read_reply(json.dumps({"sent_result": good, "balance": 9}))[0], good)
+        for bad in ("Failed", "Error 131047", "not sent", False, {"error": "x"}):
+            self.assertFalse(watch.read_reply(json.dumps({"sent_result": bad}))[0], bad)
+        self.assertFalse(watch.read_reply('{"error":{"message":"x"}}')[0])
+        self.assertTrue(watch.read_reply("OK")[0])
+        self.assertFalse(watch.read_reply("Error: no")[0])
+
+    def test_sample_is_one_line_and_fits(self):
+        text = watch.flat(watch.sample())
+        self.assertNotRegex(text, r"[\n\t*]|    ")
+        self.assertTrue(text.startswith("TEST ONLY"))
+        self.assertGreater(len(text), 500)
+        self.assertLessEqual(len(text), 900)
 
     def test_several_people_and_one_bad_key(self):
         bad = watch.urllib.error.HTTPError("x", 410, "SECRET", {}, io.BytesIO(b'{"error":{"message":"Wrong Authentication SECRET"}}'))
@@ -186,7 +202,7 @@ class Send(unittest.TestCase):
 
     def test_long_alert_keeps_places_and_link(self):
         shows = {str(i): {**show(True, O, f"Cinema {i} (4K | Sofa), Area, Chennai"), "date": "2026-12-17"} for i in range(15)}
-        text = watch.message({}, watch.count(shows), list(shows), [], shows)[:1500]
+        text = watch.flat(watch.message({}, watch.count(shows), list(shows), [], shows))
         self.assertIn(watch.DISTRICT, text)
         self.assertIn("Cinema 14, Area", text)
 
