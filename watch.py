@@ -31,6 +31,8 @@ FAILS_BEFORE_ALERT = 3
 COOLDOWN_MIN = 30  # a seat held and released must not message every check...
 BIG_REOPEN = 10  # ...unless at least this many seats are free
 DISTRICT = "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-chennai-MV176735"
+IN_CLOUD = os.environ.get("GITHUB_ACTIONS") == "true"  # PVR refuses GitHub's servers (403, tested 2026-11-30)
+DISTRICT_NAME = "All cinemas (District)" if IN_CLOUD else "Other cinemas"
 PVR_NAMES = ("PVR", "INOX", "HDFC MILLENNIA PVR")  # read from PVR itself, so skipped on District
 API = "https://api3.pvrcinemas.com/api/v1/booking/content/"
 LINK = f"https://www.pvrcinemas.com/moviesessions/{CITY}/AVENGERS-DOOMSDAY/{MOVIE_ID}"
@@ -123,7 +125,7 @@ def fetch_pvr():
 
 
 def fetch_district():
-    """Non-PVR cinemas. robots.txt disallows URLs with '?', so only the plain page is read:
+    """In the cloud every cinema, on a PC only those outside PVR/INOX. robots.txt disallows URLs with '?', so only the plain page is read:
     it shows one date (the first one on sale) and one language (English)."""
     last = None
     for attempt in range(3):
@@ -148,7 +150,7 @@ def parse_district(data):
                 name = " ".join(c["cinemaInfo"]["name"].split())
                 for s in c["sessions"]:
                     seen_any = True
-                    if name.upper().startswith(PVR_NAMES) or s["showDate"] not in DATES:
+                    if (not IN_CLOUD and name.upper().startswith(PVR_NAMES)) or s["showDate"] not in DATES:
                         continue
                     if LANGUAGES and s["lang"] not in LANGUAGES:
                         continue
@@ -156,7 +158,7 @@ def parse_district(data):
                         continue
                     seats = int(s["avail"])
                     shows[f"dis-{s['cid']}-{s['sid']}"] = {
-                        "source": "Other cinemas", "date": s["showDate"], "cinema": name, "time": s["showTimeText"],
+                        "source": DISTRICT_NAME, "date": s["showDate"], "cinema": name, "time": s["showTimeText"],
                         "lang": s["lang"], "format": s.get("scrnFmt") or "", "bookable": seats > 0,
                         "note": f"{seats} of {s['total']} seats", "seats": seats,
                     }
@@ -165,7 +167,7 @@ def parse_district(data):
     return shows
 
 
-SOURCES = {"PVR/INOX": fetch_pvr, "Other cinemas": fetch_district}
+SOURCES = {DISTRICT_NAME: fetch_district} if IN_CLOUD else {"PVR/INOX": fetch_pvr, DISTRICT_NAME: fetch_district}
 
 
 def fetch_all():
@@ -251,7 +253,7 @@ def count_lines(before, after):
 
 
 def links(sources):
-    return [f"{n}: {u}" for n, u in (("PVR/INOX", LINK), ("Other cinemas", DISTRICT)) if n in sources]
+    return [f"{n}: {u}" for n, u in (("PVR/INOX", LINK), (DISTRICT_NAME, DISTRICT)) if n in sources]
 
 
 def message(before, after, new, opened, shows):
