@@ -3,6 +3,7 @@ import contextlib
 import datetime
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,14 +27,14 @@ class Watch(unittest.TestCase):
         self.sent = []
         self.clock = 1_000_000
 
-    def check(self, pvr, other=None, send=None, minutes=10):
+    def check(self, pvr, other=None, send=None, minutes=10, hour=3, day=30, month=11):
         self.clock += minutes * 60
         src = {n: mock.Mock(side_effect=v) if isinstance(v, Exception) else mock.Mock(return_value=v)
                for n, v in ((P, pvr), (O, other or {}))}
         n = len(self.sent)
         fake_dt = mock.Mock(wraps=watch.dt)
         fake_dt.datetime = mock.Mock(wraps=datetime.datetime)
-        fake_dt.datetime.now.return_value = datetime.datetime(2026, 11, 30, 12)
+        fake_dt.datetime.now.return_value = datetime.datetime(2026, month, day, hour)
         out = mock.Mock(wraps=io.StringIO(), reconfigure=lambda **k: None)
         with mock.patch.object(watch, "STATE", self.state), mock.patch.object(watch, "SOURCES", src), \
                 mock.patch.object(watch, "send", send or self.sent.append), mock.patch("sys.argv", ["watch.py"]), \
@@ -113,14 +114,103 @@ class Watch(unittest.TestCase):
         self.assertEqual([len(self.check(RuntimeError("x"))) for _ in range(5)], [0, 0, 1, 0, 0])
         self.assertEqual(self.check({"a": show()}), [])
 
-    def test_key_never_printed(self):
+    def test_alive_once_a_day_and_not_before_ten(self):
+        self.check({"a": show()}, hour=3)
+        self.assertEqual(self.check({"a": show()}, hour=9), [])
+        self.assertIn("still alive", self.check({"a": show()}, hour=10)[0])
+        self.assertEqual(self.check({"a": show()}, hour=11), [])
+        self.assertIn("still alive", self.check({"a": show()}, hour=10, day=1, month=12)[0])
+
+
+ENV = {"WHATSAPP_TOKEN": "SECRETTOKEN", "WHATSAPP_PHONE_ID": "111", "WHATSAPP_TO": "+91 98765 43210"}
+
+
+class Send(unittest.TestCase):
+    def test_request_and_single_line(self):
+        seen = []
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = io.BytesIO(b'{"messages":[{"id":"x"}]}')
+        with mock.patch.dict("os.environ", ENV), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(watch.urllib.request, "urlopen", side_effect=lambda r, **k: seen.append(r) or reply):
+            watch.send("*One*\n\nTwo\tx    y\n" + "z" * 2000)
+        body = json.loads(seen[0].data)
+        text = body["template"]["components"][0]["parameters"][0]["text"]
+        self.assertEqual(body["to"], "919876543210")
+        self.assertTrue(text.startswith("One | Two x y | zzz"))
+        self.assertLessEqual(len(text), 900)
+        self.assertNotRegex(text, r"[\n\t]|    ")
+
+    def test_secrets_never_printed(self):
         out = io.StringIO()
-        err = watch.urllib.error.HTTPError("https://x/?apikey=SECRET", 403, "SECRET", {}, None)
-        with mock.patch.dict("os.environ", {"WHATSAPP_PHONE": "1", "CALLMEBOT_KEY": "SECRET"}), \
-                mock.patch.object(watch.urllib.request, "urlopen", side_effect=err), contextlib.redirect_stdout(out):
+        err = watch.urllib.error.HTTPError("https://x", 401, "SECRETTOKEN", {}, io.BytesIO(
+            b'{"error":{"code":190,"message":"bad SECRETTOKEN 919876543210"}}'))
+        with mock.patch.dict("os.environ", ENV), contextlib.redirect_stdout(out), \
+                mock.patch.object(watch.urllib.request, "urlopen", side_effect=err):
             with self.assertRaises(SystemExit) as e:
                 watch.send("hi")
-        self.assertNotIn("SECRET", str(e.exception) + out.getvalue())
+        said = str(e.exception) + out.getvalue()
+        self.assertIn("190", said)
+        self.assertNotIn("SECRETTOKEN", said)
+        self.assertNotIn("9876543210", said)
+
+    def test_long_alert_keeps_places_and_link(self):
+        shows = {str(i): {**show(True, O, f"Cinema {i} (4K | Sofa), Area, Chennai"), "date": "2026-12-17"} for i in range(15)}
+        text = watch.flat(watch.message({}, watch.count(shows), list(shows), [], shows))
+        self.assertIn(watch.DISTRICT, text)
+        self.assertIn("Cinema 14, Area", text)
+
+
+sys.path.insert(0, str(Path(__file__).parent / "api"))
+import check as cloud  # noqa: E402
+
+
+class Cloud(unittest.TestCase):
+    """The Vercel side, with Redis and WhatsApp faked."""
+
+    def setUp(self):
+        self.db, self.sent = {}, []
+
+    def redis(self, cmd, key, *a):
+        if cmd == "SET":
+            if "NX" in a and key in self.db:
+                return None
+            self.db[key] = a[0]
+            return "OK"
+        return self.db.pop(key, None) if cmd == "DEL" else self.db.get(key)
+
+    def go(self, shows, send=None):
+        with mock.patch.object(cloud, "redis", self.redis), mock.patch.object(watch, "over", lambda: False), \
+                mock.patch.object(watch, "fetch_all", lambda: (json.loads(json.dumps(shows)), {})), \
+                mock.patch.object(watch, "send", send or self.sent.append), contextlib.redirect_stdout(io.StringIO()):
+            return cloud.check()
+
+    def test_state_survives_between_checks(self):
+        self.go({"a": show()})
+        self.go({"a": show(True)})
+        self.assertIn("Time to book, boy", self.sent[-1])
+        n = len(self.sent)
+        self.go({"a": show(True)})
+        self.assertEqual(len(self.sent), n)
+
+    def test_failed_send_keeps_old_state_and_frees_lock(self):
+        self.go({"a": show()})
+        with self.assertRaises(SystemExit):
+            self.go({"a": show(True)}, send=mock.Mock(side_effect=SystemExit("x")))
+        self.assertNotIn(cloud.LOCK, self.db)
+        self.go({"a": show(True)})
+        self.assertIn("Now bookable", self.sent[-1])
+
+    def test_second_check_waits(self):
+        self.db[cloud.LOCK] = "1"
+        self.assertIn("busy", self.go({"a": show()})[1])
+
+    def test_only_the_secret_gets_in(self):
+        with mock.patch.dict("os.environ", {"CRON_SECRET": "abc"}):
+            self.assertTrue(cloud.allowed("Bearer abc"))
+            for bad in (None, "", "abc", "Bearer ", "Bearer abd", "Bearer \u20b9"):
+                self.assertFalse(cloud.allowed(bad))
+        with mock.patch.dict("os.environ", {"CRON_SECRET": ""}):
+            self.assertFalse(cloud.allowed("Bearer "))
 
 
 if __name__ == "__main__":

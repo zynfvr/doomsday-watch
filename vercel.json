@@ -1,4 +1,4 @@
 {
   "regions": ["bom1"],
-  "functions": { "api/probe.py": { "maxDuration": 60 } }
+  "functions": { "api/check.py": { "maxDuration": 120 } }
 }
