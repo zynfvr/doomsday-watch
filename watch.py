@@ -27,7 +27,7 @@ CINEMAS = []  # [] = all in Chennai, or parts of names, e.g. ["Palazzo", "Sathya
 BOOKABLE = {1: "Available", 2: "Filling fast"}
 GONE_AFTER = 2  # checks in a row a show must be missing before it counts as removed
 FAILS_BEFORE_ALERT = 3
-GRAPH = os.environ.get("WHATSAPP_GRAPH_VERSION", "v23.0")
+GRAPH = os.environ.get("WHATSAPP_GRAPH_VERSION", "v25.0")
 TEMPLATE, TEMPLATE_LANG = "doomsday_alert", "en"  # body: one variable, see WHATSAPP-TEMPLATE.md
 ALIVE_HOUR = 10  # daily "still alive" message, from this hour IST
 COOLDOWN_MIN = 30  # a seat held and released must not message every check...
