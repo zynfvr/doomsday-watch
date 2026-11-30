@@ -30,6 +30,7 @@ FAILS_BEFORE_ALERT = 3
 INOUT = "https://api.inout.bot/send"
 SMALL_PER_DAY = 3  # messages a day about fewer than BIG_REOPEN seats, so leftovers can't use up the balance
 LOW_BALANCE = 4
+QUIET_HOURS = 3  # after a ticket alert, hold the next ones this long, then send what is still open in one message
 COOLDOWN_MIN = 30  # a seat held and released must not message every check...
 BIG_REOPEN = 10  # ...unless at least this many seats are free
 DISTRICT = "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-chennai-MV176735"
@@ -352,6 +353,14 @@ def save(state):
     STATE.write_text(json.dumps(state, indent=1, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def hold(keys, shows, prev, pending=False):
+    """Not announced yet: leave these shows so that a later check announces them if they are still open."""
+    for k in keys:
+        shows[k]["told"], shows[k]["told_at"] = False, prev.get(k, {}).get("told_at", 0)
+        if pending:
+            shows[k]["pending"] = True
+
+
 def run(state):
     """One check. Returns (new state, texts to send)."""
     now, errors = fetch_all()
@@ -374,25 +383,40 @@ def run(state):
                                + count_lines(None, count(mine)) + ["", f"*Bookable now ({len(bookable)})*"]
                                + listing(bookable, shows)))
         new = [k for k in new if k not in mine]
+    waiting = [k for k in shows if prev.get(k, {}).get("pending")]  # new shows held back by the quiet time
+    new += [k for k in waiting if k not in new]
+    opened = [k for k in opened if k not in new]
+    stamp, last_alert, held_counts = int(time.time()), state.get("last_alert", 0), state.get("held_counts")
     today = dt.datetime.now(IST).date().isoformat()
     small = state.get("small") or {}
     if small.get("day") != today:
         small = {"day": today, "sent": 0}
+    # the 2 minutes allow for a timer that fires slightly early
+    if (new or opened) and stamp - last_alert < QUIET_HOURS * 3600 - 120:
+        print(f"Quiet time: holding {len(new) + len(opened)} opening(s)")
+        hold(new, shows, prev, pending=True)
+        hold(opened, shows, prev)
+        held_counts = held_counts or before
+        new, opened = [], []
     if opened and not new and all((shows[k].get("seats") or BIG_REOPEN) < BIG_REOPEN for k in opened):
         if small["sent"] < SMALL_PER_DAY:
             small = {**small, "sent": small["sent"] + 1}
         else:
             print(f"Not messaged, daily limit for small openings: {len(opened)}")
-            for k in opened:
-                shows[k]["told"] = False
+            hold(opened, shows, prev)
             opened = []
     if new or opened:
-        texts.append(message(before, after, new, opened, shows))
+        texts.append(message(held_counts or before, after, new, opened, shows))
+        last_alert, held_counts = stamp, None
+        for k in new:
+            shows[k].pop("pending", None)
+            shows[k]["told"] = shows[k]["bookable"]
     down = [n for n in SOURCES if fails[n] == FAILS_BEFORE_ALERT]
     if down:
         texts.append(f"Doomsday watcher: I can't read {' or '.join(down)} ({FAILS_BEFORE_ALERT} checks in a row failed).")
 
-    return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)), "small": small}, texts
+    return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)), "small": small,
+            "last_alert": last_alert, "held_counts": held_counts}, texts
 
 
 def sample():

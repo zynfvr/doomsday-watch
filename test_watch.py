@@ -26,6 +26,9 @@ class Watch(unittest.TestCase):
         self.state = Path(self.tmp.name) / "state.json"
         self.sent = []
         self.clock = 1_000_000
+        quiet = mock.patch.object(watch, "QUIET_HOURS", 0)  # off, except in the quiet-time tests
+        quiet.start()
+        self.addCleanup(quiet.stop)
 
     def check(self, pvr, other=None, send=None, minutes=10, hour=3, day=30, month=11):
         self.clock += minutes * 60
@@ -127,6 +130,74 @@ class Watch(unittest.TestCase):
         self.assertEqual(len(self.check({"p": show()}, {"r": show(True, O, "EGA", 2)})), 1)  # a new show always gets through
 
 
+class Quiet(Watch):
+    """The 3-hour quiet time."""
+
+    def setUp(self):
+        super().setUp()
+        on = mock.patch.object(watch, "QUIET_HOURS", 3)
+        on.start()
+        self.addCleanup(on.stop)
+
+    def quiet_second_opening_is_held_then_sent(self):
+        self.check({"a": show(), "b": show(cinema="Rohini")})
+        self.assertEqual(len(self.check({"a": show(True), "b": show(cinema="Rohini")})), 1)
+        for _ in range(17):
+            self.assertEqual(self.check({"a": show(True), "b": show(True, cinema="Rohini")}), [])
+        msg = self.check({"a": show(True), "b": show(True, cinema="Rohini")})
+        self.assertEqual(len(msg), 1)
+        self.assertIn("Opened at: Rohini", msg[0])
+        self.assertIn("bookable 1 > 2", msg[0])
+        self.assertEqual(self.check({"a": show(True), "b": show(True, cinema="Rohini")}, minutes=200), [])
+
+    def quiet_new_shows_are_held_and_grouped(self):
+        self.check({"a": show()})
+        self.check({"a": show(True)})
+        three = {"a": show(True), "n": show(True, cinema="Rohini")}
+        self.assertEqual(self.check(three), [])
+        three["m"] = show(cinema="Vetri")
+        self.assertEqual(self.check(three), [])
+        msg = self.check(three, minutes=180)
+        self.assertEqual(len(msg), 1)
+        self.assertIn("New shows (2)", msg[0])
+        self.assertIn("Rohini; Vetri", msg[0])
+        self.assertIn("shows 1 > 3", msg[0])
+        self.assertEqual(self.check(three, minutes=200), [])
+
+    def quiet_sold_out_meanwhile_is_not_sent(self):
+        self.check({"a": show(), "b": show()})
+        self.check({"a": show(True), "b": show()})
+        self.check({"a": show(True), "b": show(True)})
+        self.assertEqual(self.check({"a": show(True), "b": show()}, minutes=180), [])
+
+    def quiet_alert_after_a_calm_spell_is_immediate(self):
+        self.check({"a": show(), "b": show()})
+        self.check({"a": show(True), "b": show()})
+        self.assertEqual(len(self.check({"a": show(True), "b": show(True)}, minutes=181)), 1)
+
+    def quiet_starting_message_does_not_start_it(self):
+        self.check({"a": show()})
+        self.assertEqual(len(self.check({"a": show(True)})), 1)
+
+    def quiet_outage_warning_still_gets_through(self):
+        self.check({"a": show()})
+        self.check({"a": show(True)})
+        self.assertEqual([len(self.check(RuntimeError("x"))) for _ in range(3)], [0, 0, 1])
+
+    def quiet_failed_send_does_not_start_it(self):
+        self.check({"a": show()})
+        with self.assertRaises(SystemExit):
+            self.check({"a": show(True)}, send=mock.Mock(side_effect=SystemExit("down")))
+        self.assertEqual(len(self.check({"a": show(True)})), 1)
+
+
+# only the quiet_* checks belong to Quiet, not the inherited test_* ones
+for _n in [n for n in dir(Quiet) if n.startswith("test_")]:
+    setattr(Quiet, _n, None)
+for _n in [n for n in dir(Quiet) if n.startswith("quiet_")]:
+    setattr(Quiet, "test_" + _n, getattr(Quiet, _n))
+
+
 def reply(body):
     r = mock.MagicMock()
     r.__enter__.return_value = io.BytesIO(json.dumps(body).encode())
@@ -226,7 +297,7 @@ class Cloud(unittest.TestCase):
         return self.db.pop(key, None) if cmd == "DEL" else self.db.get(key)
 
     def go(self, shows, send=None):
-        with mock.patch.object(cloud, "redis", self.redis), mock.patch.object(watch, "over", lambda: False), \
+        with mock.patch.object(watch, "QUIET_HOURS", 0), mock.patch.object(cloud, "redis", self.redis), mock.patch.object(watch, "over", lambda: False), \
                 mock.patch.object(watch, "fetch_all", lambda: (json.loads(json.dumps(shows)), {})), \
                 mock.patch.object(watch, "send", send or self.sent.append), contextlib.redirect_stdout(io.StringIO()):
             return cloud.check()
