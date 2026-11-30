@@ -14,7 +14,7 @@ import watch
 P, O = "PVR/INOX", "Other cinemas"
 
 
-def show(bookable=False, source=P, cinema="PVR Test", seats=None):
+def show(bookable=False, source=P, cinema="PVR Sathyam", seats=None):
     return {"source": source, "date": "2026-12-17", "cinema": cinema, "time": "06:00 AM", "lang": "English",
             "format": "3D", "bookable": bookable, "note": "Available", "seats": seats}
 
@@ -26,7 +26,7 @@ class Watch(unittest.TestCase):
         self.state = Path(self.tmp.name) / "state.json"
         self.sent = []
         self.clock = 1_000_000
-        quiet = mock.patch.object(watch, "QUIET_HOURS", 0)  # off, except in the quiet-time tests
+        quiet = mock.patch.multiple(watch, QUIET_HOURS=0, NEW_GAP_MIN=0)  # off, except in the quiet-time tests
         quiet.start()
         self.addCleanup(quiet.stop)
 
@@ -66,33 +66,91 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.check({"a": show()}), [])
 
     def test_both_sources_named_in_one_message(self):
-        self.check({"a": show()}, {"r": show(source=O, cinema="EGA")})
-        msg = self.check({"a": show(True)}, {"r": show(source=O, cinema="EGA"), "z": show(True, O, "Rohini", 90)})
+        self.check({"a": show()}, {"r": show(source=O, cinema="Sangam Cinemas")})
+        msg = self.check({"a": show(True)}, {"r": show(source=O, cinema="Sangam Cinemas"), "z": show(True, O, "Rohini Silver Screens", 90)})
         self.assertEqual(len(msg), 1)
-        self.assertIn("Opened at: PVR Test; Rohini", msg[0])
+        self.assertIn("Opened at: PVR Sathyam; Rohini Silver Screens", msg[0])
 
     def test_one_source_down_does_not_hide_the_other(self):
-        self.check({"a": show()}, {"r": show(source=O)})
-        self.assertIn("Now bookable", self.check(RuntimeError("x"), {"r": show(True, O, "EGA", 5)})[0])
-        self.assertEqual(self.check({"a": show()}, {"r": show(True, O, "EGA", 5)}), [])
+        self.check({"a": show()}, {"r": show(False, O, "Sangam Cinemas", 0)})
+        self.assertIn("Now bookable", self.check(RuntimeError("x"), {"r": show(True, O, "Sangam Cinemas", 50)})[0])
+        self.assertEqual(self.check({"a": show()}, {"r": show(True, O, "Sangam Cinemas", 50)}), [])
 
     def test_source_that_first_works_later_is_a_baseline(self):
         self.check({"a": show()}, RuntimeError("x"))
-        msg = self.check({"a": show()}, {"r": show(True, O, "EGA", 5)})
+        msg = self.check({"a": show()}, {"r": show(True, O, "Sangam Cinemas", 50)})
         self.assertIn("started (Chennai): Other cinemas", msg[0])
         self.assertNotIn("Time to book", msg[0])
 
-    def test_held_seats_do_not_spam_but_are_told_after_cooldown(self):
-        self.check({}, {"r": show(False, O, "EGA", 0)})
-        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 2)})), 1)
-        self.check({}, {"r": show(False, O, "EGA", 0)})
-        self.assertEqual(self.check({}, {"r": show(True, O, "EGA", 2)}), [])
-        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 2)})), 1)
+    def test_pvr_flapping_waits_for_cooldown(self):
+        self.check({"a": show()})
+        self.assertEqual(len(self.check({"a": show(True)})), 1)
+        self.check({"a": show()})
+        self.assertEqual(self.check({"a": show(True)}), [])
+        self.assertEqual(len(self.check({"a": show(True)})), 1)
 
-    def test_big_reopening_skips_cooldown(self):
-        self.check({}, {"r": show(True, O, "EGA", 2)})
-        self.check({}, {"r": show(False, O, "EGA", 0)})
-        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 80)})), 1)
+    def test_leftover_seats_go_to_the_sheet_only_until_there_are_ten(self):
+        self.check({}, {"r": show(False, O, "Sangam Cinemas", 0)})
+        self.assertEqual(self.check({}, {"r": show(True, O, "Sangam Cinemas", 4)}), [])
+        self.assertIn("OPENED", self.log())
+        self.assertEqual(len(self.check({}, {"r": show(True, O, "Sangam Cinemas", 40)})), 1)
+
+    def test_other_cinemas_never_message_but_are_logged(self):
+        self.check({"a": show()}, {"r": show(False, O, "Albert Theatre", 0)})
+        self.assertEqual(self.check({"a": show()}, {"r": show(True, O, "Albert Theatre", 400), "n": show(True, O, "Albert Theatre", 400)}), [])
+        self.assertEqual(sorted(self.log()), ["NEW SHOW, OPEN", "OPENED"])
+
+    def test_good_cinemas_one_a_day_except_a_new_cinema(self):
+        ro, ve = "Rohini Silver Screens", "Vettri Theatres"
+        off = {"r": show(False, O, ro, 0), "s": show(False, O, ro, 0)}
+        self.check({}, off)
+        one = {**off, "r": show(True, O, ro, 90)}
+        self.assertEqual(len(self.check({}, one)), 1)
+        two = {"r": show(True, O, ro, 90), "s": show(True, O, ro, 90)}
+        self.assertEqual(self.check({}, two, minutes=300), [])
+        three = {**two, "v": show(True, O, ve, 90)}
+        msg = self.check({}, three, minutes=10)
+        self.assertEqual(len(msg), 1)
+        self.assertIn("Opened at: Vettri Theatres", msg[0])
+        msg = self.check({}, three, minutes=60, day=1, month=12)
+        self.assertEqual(len(msg), 1)  # next day: the one held yesterday, still open
+        self.assertIn("Opened at: Rohini", msg[0])
+        self.assertEqual(self.check({}, three, minutes=60, day=2, month=12), [])
+
+    def test_good_cinema_does_not_silence_a_top_one(self):
+        self.check({"a": show()}, {"r": show(False, O, "Rohini Silver Screens", 0)})
+        with mock.patch.object(watch, "QUIET_HOURS", 3):
+            self.assertEqual(len(self.check({"a": show()}, {"r": show(True, O, "Rohini Silver Screens", 90)})), 1)
+            self.assertEqual(len(self.check({"a": show(True)}, {"r": show(True, O, "Rohini Silver Screens", 90)})), 1)
+
+    def test_tiers_match_the_real_names(self):
+        for name in ("PVR Sathyam Royapettah Chennai", "PVR VR Chennai Anna Nagar", "PVR Palazzo-The Nexus Vijaya Mall",
+                     "INOX Luxe Phoenix Market City, Velachery (formerly Jazz Cinemas)Chennai", "PVR AEROHUB Chennai",
+                     "HDFC Millennia PVR: Escape-Express Avenue Mall", "INOX The Marina Mall, OMR, Chennai",
+                     "Sangam Cinemas (4K RGB Laser Dolby Atmos 64CH | Couple Sofa), Kilpauk, Chennai",
+                     "Kamala Cinemas 4K RGB Laser Dolby, Vadapalani, Chennai", "Cinepolis BSR Mall OMR, Thoraipakkam, Chennai"):
+            self.assertEqual(watch.tier(name), 1, name)
+        for name in ("Rohini Silver Screens, Koyambedu", "Vettri Theatres RGB Laser, Chrompet"):
+            self.assertEqual(watch.tier(name), 2, name)
+        for name in ("EGA Cinemas, Kilpauk", "PVR, Grand Mall, Velachery", "C3 Cinemas (Rohini) Mamandur", "Seven Screen's Cinemas"):
+            self.assertEqual(watch.tier(name), 3, name)
+
+    def test_history_for_the_sheet(self):
+        self.check({"a": show(True), "b": show()})
+        self.assertEqual(self.log(), [])
+        self.check({"a": show(), "b": show(True)})
+        self.assertEqual(sorted(self.log()), ["NO LONGER BOOKABLE", "OPENED"])
+        self.check({"a": show()})
+        self.check({"a": show()})
+        self.assertIn("REMOVED", self.log())
+        self.check({"a": show(True)}, minutes=60)
+        s = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(s["shows"]["a"]["times_opened"], 2)
+        self.assertTrue(s["shows"]["a"]["first_seen"])
+        self.assertEqual([e[0] for e in s["log"]], list(range(1, len(s["log"]) + 1)))
+
+    def log(self):
+        return [e[2] for e in json.loads(self.state.read_text(encoding="utf-8"))["log"]]
 
     def test_swap_with_same_count_still_alerts(self):
         self.check({"a": show(), "b": show()})
@@ -117,50 +175,38 @@ class Watch(unittest.TestCase):
         self.assertEqual([len(self.check(RuntimeError("x"))) for _ in range(5)], [0, 0, 1, 0, 0])
         self.assertEqual(self.check({"a": show()}), [])
 
-    def test_small_openings_are_limited_per_day_but_big_ones_are_not(self):
-        sent = 0
-        self.check({}, {"r": show(False, O, "EGA", 0)})
-        for _ in range(6):
-            sent += len(self.check({}, {"r": show(True, O, "EGA", 2)}, minutes=60))
-            self.check({}, {"r": show(False, O, "EGA", 0)})
-        self.assertEqual(sent, watch.SMALL_PER_DAY)
-        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 40)}, minutes=60)), 1)
-        self.check({}, {"r": show(False, O, "EGA", 0)})
-        self.assertEqual(len(self.check({}, {"r": show(True, O, "EGA", 2)}, minutes=60, day=1, month=12)), 1)
-        self.assertEqual(len(self.check({"p": show()}, {"r": show(True, O, "EGA", 2)})), 1)  # a new show always gets through
-
 
 class Quiet(Watch):
     """The 3-hour quiet time."""
 
     def setUp(self):
         super().setUp()
-        on = mock.patch.object(watch, "QUIET_HOURS", 3)
+        on = mock.patch.multiple(watch, QUIET_HOURS=3, NEW_GAP_MIN=30)
         on.start()
         self.addCleanup(on.stop)
 
     def quiet_second_opening_is_held_then_sent(self):
-        self.check({"a": show(), "b": show(cinema="Rohini")})
-        self.assertEqual(len(self.check({"a": show(True), "b": show(cinema="Rohini")})), 1)
+        self.check({"a": show(), "b": show(cinema="PVR Palazzo")})
+        self.assertEqual(len(self.check({"a": show(True), "b": show(cinema="PVR Palazzo")})), 1)
         for _ in range(17):
-            self.assertEqual(self.check({"a": show(True), "b": show(True, cinema="Rohini")}), [])
-        msg = self.check({"a": show(True), "b": show(True, cinema="Rohini")})
+            self.assertEqual(self.check({"a": show(True), "b": show(True, cinema="PVR Palazzo")}), [])
+        msg = self.check({"a": show(True), "b": show(True, cinema="PVR Palazzo")})
         self.assertEqual(len(msg), 1)
-        self.assertIn("Opened at: Rohini", msg[0])
+        self.assertIn("Opened at: PVR Palazzo", msg[0])
         self.assertIn("bookable 1 > 2", msg[0])
-        self.assertEqual(self.check({"a": show(True), "b": show(True, cinema="Rohini")}, minutes=200), [])
+        self.assertEqual(self.check({"a": show(True), "b": show(True, cinema="PVR Palazzo")}, minutes=200), [])
 
-    def quiet_new_shows_are_held_and_grouped(self):
+    def quiet_new_shows_skip_the_wait_but_are_grouped(self):
         self.check({"a": show()})
         self.check({"a": show(True)})
-        three = {"a": show(True), "n": show(True, cinema="Rohini")}
+        three = {"a": show(True), "n": show(True, cinema="PVR Palazzo")}
+        self.assertEqual(self.check(three), [])  # 10 minutes after an alert
+        three["m"] = show(cinema="PVR Escape")
         self.assertEqual(self.check(three), [])
-        three["m"] = show(cinema="Vetri")
-        self.assertEqual(self.check(three), [])
-        msg = self.check(three, minutes=180)
+        msg = self.check(three)  # 30 minutes after it
         self.assertEqual(len(msg), 1)
         self.assertIn("New shows (2)", msg[0])
-        self.assertIn("Rohini; Vetri", msg[0])
+        self.assertIn("PVR Escape; PVR Palazzo", msg[0])
         self.assertIn("shows 1 > 3", msg[0])
         self.assertEqual(self.check(three, minutes=200), [])
 
@@ -272,14 +318,15 @@ class Send(unittest.TestCase):
         self.assertNotIn("SECRET", failed)
 
     def test_long_alert_keeps_places_and_link(self):
-        shows = {str(i): {**show(True, O, f"Cinema {i} (4K | Sofa), Area, Chennai"), "date": "2026-12-17"} for i in range(15)}
+        shows = {str(i): {**show(True, O, f"Sangam Cinemas {i} (4K | Sofa), Area, Chennai"), "date": "2026-12-17"} for i in range(15)}
         text = watch.flat(watch.message({}, watch.count(shows), list(shows), [], shows))
         self.assertIn(watch.DISTRICT, text)
-        self.assertIn("Cinema 14, Area", text)
+        self.assertIn("Sangam Cinemas 14, Area", text)
 
 
 sys.path.insert(0, str(Path(__file__).parent / "api"))
 import check as cloud  # noqa: E402
+import sheet  # noqa: E402
 
 
 class Cloud(unittest.TestCase):
@@ -317,6 +364,47 @@ class Cloud(unittest.TestCase):
         self.assertNotIn(cloud.LOCK, self.db)
         self.go({"a": show(True)})
         self.assertIn("Now bookable", self.sent[-1])
+
+    def test_sheet_trouble_never_repeats_an_alert_and_keeps_the_log(self):
+        env = {"SHEET_URL": "https://script.google.com/macros/s/x/exec", "SHEET_SECRET": "SECRET"}
+        with mock.patch.dict("os.environ", env):
+            with mock.patch.object(sheet.urllib.request, "urlopen", side_effect=OSError("SECRET")):
+                self.go({"a": show()})
+                status, text = self.go({"a": show(True)})
+            self.assertEqual(status, 200)
+            self.assertIn("not reachable", text)
+            self.assertNotIn("SECRET", text)
+            n = len(self.sent)
+            self.assertEqual(len(json.loads(self.db[cloud.KEY])["log"]), 1)
+            sent = []
+            with mock.patch.object(sheet.urllib.request, "urlopen", lambda r, **k: sent.append(json.loads(r.data)) or reply({"ok": True})):
+                self.assertIn("sheet: written", self.go({"a": show(True)})[1])
+            self.assertEqual(len(self.sent), n)
+            self.assertEqual(sent[0]["log"][0][2], "OPENED")
+            self.assertEqual(json.loads(self.db[cloud.KEY])["log"], [])
+
+    def test_sheet_replies(self):
+        env = {"SHEET_URL": "https://script.google.com/macros/s/x/exec", "SHEET_SECRET": "SECRET"}
+        html = mock.MagicMock()
+        html.__enter__.return_value = io.BytesIO(b"<html>sign in</html>")
+        with mock.patch.dict("os.environ", env):
+            for answer, word in ((reply({"ok": False, "why": "secret"}), "secret not accepted"), (html, "Anyone"),
+                                 (reply({"ok": False}), "failed"), (reply([1]), "failed")):
+                with mock.patch.object(sheet.urllib.request, "urlopen", return_value=answer):
+                    self.assertIn(word, sheet.push({"shows": {}}))
+        with mock.patch.dict("os.environ", {**env, "SHEET_URL": "https://evil.example/"}):
+            self.assertIn("incomplete", sheet.push({"shows": {}}))
+
+    def test_sheet_layout_and_no_formulas(self):
+        shows = {"a": show(True), "b": show(), "c": show(True, cinema="=HYPERLINK(1)"), "o": show(True, O, "Sangam Cinemas", 50)}
+        data = sheet.payload({"shows": shows, "log": [[1, "x", "OPENED", "Top", "=EVIL()", "y", ""]]}, "s")
+        pvr = data["tabs"]["PVR-INOX"]
+        self.assertEqual([r["kind"] for r in pvr], ["day", "open1", "open", "closed"])
+        self.assertIn("3 shows, 2 open", pvr[0]["cells"][0])
+        self.assertTrue(all(len(r["cells"]) == len(sheet.HEADER) for r in pvr))
+        self.assertEqual(len(data["tabs"]["Non-PVR"]), 2)
+        everything = [c for r in pvr for c in r["cells"]] + data["log"][0][1:]
+        self.assertFalse([c for c in everything if c.startswith("=")])
 
     def test_second_check_waits(self):
         self.db[cloud.LOCK] = "1"

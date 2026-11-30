@@ -28,11 +28,15 @@ BOOKABLE = {1: "Available", 2: "Filling fast"}
 GONE_AFTER = 2  # checks in a row a show must be missing before it counts as removed
 FAILS_BEFORE_ALERT = 3
 INOUT = "https://api.inout.bot/send"
-SMALL_PER_DAY = 3  # messages a day about fewer than BIG_REOPEN seats, so leftovers can't use up the balance
 LOW_BALANCE = 4
 QUIET_HOURS = 3  # after a ticket alert, hold the next ones this long, then send what is still open in one message
+NEW_GAP_MIN = 30  # brand-new shows skip the quiet time, but not more often than this
+# Handpicked 2026-11-30. Parts of cinema names, lower case.
+TOP = ("sathyam", "pvr vr", "inox luxe", "palazzo", "escape", "aerohub", "marina mall",
+       "sangam cinemas", "kamala cinemas", "cinepolis bsr")  # WhatsApp at once, then QUIET_HOURS
+GOOD = ("rohini silver", "krishnaveni", "vettri theatres", "rakki cinemas omr")  # one WhatsApp a day
 COOLDOWN_MIN = 30  # a seat held and released must not message every check...
-BIG_REOPEN = 10  # ...unless at least this many seats are free
+BIG_REOPEN = 10  # reopenings with fewer seats than this go to the sheet only
 DISTRICT = "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-chennai-MV176735"
 DISTRICT_NAME = "Other cinemas"
 PVR_NAMES = ("PVR", "INOX", "HDFC MILLENNIA PVR")  # read from PVR itself, so skipped on District
@@ -225,6 +229,11 @@ def compare(prev, now, stamp):
     return new, opened
 
 
+def tier(cinema):
+    name = cinema.lower()
+    return 1 if any(x in name for x in TOP) else 2 if any(x in name for x in GOOD) else 3  # 3 = sheet only
+
+
 def day(d):
     return dt.date.fromisoformat(d).strftime("%a %d %b")
 
@@ -240,7 +249,7 @@ def line(s):
 
 
 def listing(keys, shows, limit=6):
-    keys = sorted(keys, key=lambda k: (shows[k]["date"], shows[k]["cinema"], dt.datetime.strptime(shows[k]["time"], "%I:%M %p")))
+    keys = sorted(keys, key=lambda k: (shows[k]["date"], tier(shows[k]["cinema"]), shows[k]["cinema"], dt.datetime.strptime(shows[k]["time"], "%I:%M %p")))
     out = ["- " + line(shows[k]) for k in keys[:limit]]
     if len(keys) > limit:
         out.append(f"...and {len(keys) - limit} more")
@@ -361,6 +370,37 @@ def hold(keys, shows, prev, pending=False):
             shows[k]["pending"] = True
 
 
+def history(state, prev, shows, first):
+    """Keep each show's dates for the sheet and list what happened, whether or not it is worth a WhatsApp.
+    Returns (events not yet written to the sheet, last event number)."""
+    log, seq = list(state.get("log", [])), state.get("seq", 0)
+    when = dt.datetime.now(IST).strftime("%d %b %I:%M %p")
+
+    def add(what, s):
+        nonlocal seq
+        seq += 1
+        log.append([seq, when, what, {1: "Top", 2: "Good", 3: "Other"}[tier(s["cinema"])], short(s["cinema"]),
+                    f"{day(s['date'])} {s['time']} {s['lang']}", s["note"] if s["seats"] is not None and s["bookable"] else ""])
+
+    for k, s in shows.items():
+        old = prev.get(k)
+        s["first_seen"] = (old or {}).get("first_seen", when)
+        s["last_opened"], s["times_opened"] = (old or {}).get("last_opened", ""), (old or {}).get("times_opened", 0)
+        was = bool(old and old["bookable"])
+        if s["bookable"] and not was:
+            s["last_opened"], s["times_opened"] = when, s["times_opened"] + 1
+        if s["source"] in first:
+            continue  # the starting list is not news
+        if old is None:
+            add("NEW SHOW, OPEN" if s["bookable"] else "NEW SHOW", s)
+        elif s["bookable"] != was:
+            add("OPENED" if s["bookable"] else "NO LONGER BOOKABLE", s)
+    for k, s in prev.items():
+        if k not in shows:
+            add("REMOVED", s)
+    return log[-500:], seq
+
+
 def run(state):
     """One check. Returns (new state, texts to send)."""
     now, errors = fetch_all()
@@ -378,50 +418,62 @@ def run(state):
     first = [n for n in SOURCES if n not in errors and n not in ready]  # first good read: a baseline, not news
     if first:
         mine = {k: s for k, s in shows.items() if s["source"] in first}
-        bookable = [k for k, s in mine.items() if s["bookable"]]
+        bookable = [k for k, s in mine.items() if s["bookable"] and tier(s["cinema"]) < 3]
         texts.append("\n".join([f"Doomsday watcher started (Chennai): {', '.join(first)}."] + links(first) + ["", "*Counts now*"]
-                               + count_lines(None, count(mine)) + ["", f"*Bookable now ({len(bookable)})*"]
+                               + count_lines(None, count(mine)) + ["", f"*Bookable now at your cinemas ({len(bookable)})*"]
                                + listing(bookable, shows)))
         new = [k for k in new if k not in mine]
-    waiting = [k for k in shows if prev.get(k, {}).get("pending")]  # new shows held back by the quiet time
-    new += [k for k in waiting if k not in new]
-    opened = [k for k in opened if k not in new]
+    log, seq = history(state, prev, shows, first)
+
+    waiting = [k for k in shows if prev.get(k, {}).get("pending")]  # new shows not announced yet
+    new = [k for k in dict.fromkeys(new + waiting) if tier(shows[k]["cinema"]) < 3]
+    opened = [k for k in opened if k not in new and tier(shows[k]["cinema"]) < 3]
+    few = [k for k in opened if shows[k].get("seats") is not None and shows[k]["seats"] < BIG_REOPEN]
+    hold(few, shows, prev)
+    opened = [k for k in opened if k not in few]
+
     stamp, last_alert, held_counts = int(time.time()), state.get("last_alert", 0), state.get("held_counts")
-    today = dt.datetime.now(IST).date().isoformat()
-    small = state.get("small") or {}
-    if small.get("day") != today:
-        small = {"day": today, "sent": 0}
+    today, good_day = dt.datetime.now(IST).date().isoformat(), state.get("good_day")
+    known = set(state.get("cinemas", []))
+    top = lambda k: tier(shows[k]["cinema"]) == 1
+    wait = stamp - last_alert
+    go = []
     # the 2 minutes allow for a timer that fires slightly early
-    if (new or opened) and stamp - last_alert < QUIET_HOURS * 3600 - 120:
-        print(f"Quiet time: holding {len(new) + len(opened)} opening(s)")
-        hold(new, shows, prev, pending=True)
-        hold(opened, shows, prev)
+    if wait >= QUIET_HOURS * 3600 - 120 or (any(map(top, new)) and wait >= NEW_GAP_MIN * 60 - 120):
+        go += [k for k in new + opened if top(k)]
+        if go:
+            last_alert = stamp
+    good = [k for k in new + opened if not top(k)]
+    fresh = [k for k in good if shows[k]["cinema"] not in known]
+    if good and good_day != today:
+        go, good_day = go + good, today
+    else:
+        go += fresh
+    held = [k for k in new + opened if k not in go]
+    if held:
+        print(f"Holding {len(held)} opening(s) for later")
+        hold([k for k in held if k in new], shows, prev, pending=True)
+        hold([k for k in held if k in opened], shows, prev)
         held_counts = held_counts or before
-        new, opened = [], []
-    if opened and not new and all((shows[k].get("seats") or BIG_REOPEN) < BIG_REOPEN for k in opened):
-        if small["sent"] < SMALL_PER_DAY:
-            small = {**small, "sent": small["sent"] + 1}
-        else:
-            print(f"Not messaged, daily limit for small openings: {len(opened)}")
-            hold(opened, shows, prev)
-            opened = []
-    if new or opened:
-        texts.append(message(held_counts or before, after, new, opened, shows))
-        last_alert, held_counts = stamp, None
-        for k in new:
+    if go:
+        texts.append(message(held_counts or before, after, [k for k in new if k in go], [k for k in opened if k in go], shows))
+        held_counts = held_counts if held else None
+        for k in go:
             shows[k].pop("pending", None)
             shows[k]["told"] = shows[k]["bookable"]
+    known |= {s["cinema"] for s in shows.values() if not s.get("pending")}
     down = [n for n in SOURCES if fails[n] == FAILS_BEFORE_ALERT]
     if down:
         texts.append(f"Doomsday watcher: I can't read {' or '.join(down)} ({FAILS_BEFORE_ALERT} checks in a row failed).")
 
-    return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)), "small": small,
-            "last_alert": last_alert, "held_counts": held_counts}, texts
+    return {"counts": after, "shows": shows, "fails": fails, "ready": sorted(ready | set(first)),
+            "last_alert": last_alert, "held_counts": held_counts, "good_day": good_day, "cinemas": sorted(known),
+            "log": log, "seq": seq}, texts
 
 
 def sample():
     """A test message as long as a real alert, so the test proves real alerts can get through."""
-    shows = {str(i): {"source": n, "date": DATES[0], "cinema": f"Test Cinema {i}, Chennai", "time": "04:50 PM",
+    shows = {str(i): {"source": n, "date": DATES[0], "cinema": f"Sathyam Test {i}, Chennai", "time": "04:50 PM",
                       "lang": "English", "bookable": True, "note": "TEST, not real", "seats": 99}
              for i, n in enumerate(list(SOURCES) * 4)}
     return "TEST ONLY, nothing opened.\n" + message({}, count(shows), [], list(shows), shows)

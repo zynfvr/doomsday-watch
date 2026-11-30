@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import sheet  # noqa: E402
 import watch  # noqa: E402
 
 KEY, LOCK = "doomsday:state", "doomsday:lock"
@@ -51,8 +52,12 @@ def check(test=False):
         state, texts = watch.run(json.loads(redis("GET", KEY) or "{}"))
         if texts:
             watch.send("\n".join(texts))  # if this fails the old state stays, so the next check tries again
-        redis("SET", KEY, json.dumps(state))
-        return 200, f"ok: {len(texts)} alert(s) sent, failing: {[n for n, f in state['fails'].items() if f] or 'none'}"
+        redis("SET", KEY, json.dumps(state))  # before the sheet: a sheet problem must never repeat an alert
+        problem = sheet.push(state)
+        if sheet.on() and not problem:
+            redis("SET", KEY, json.dumps(state))  # the log was written, so it is empty now
+        return 200, (f"ok: {len(texts)} alert(s) sent, failing: {[n for n, f in state['fails'].items() if f] or 'none'}, "
+                     f"sheet: {problem or ('written' if sheet.on() else 'not set up')}")
     finally:
         redis("DEL", LOCK)
 
