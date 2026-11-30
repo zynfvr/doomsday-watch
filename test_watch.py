@@ -135,22 +135,32 @@ class Watch(unittest.TestCase):
         for name in ("EGA Cinemas, Kilpauk", "PVR, Grand Mall, Velachery", "C3 Cinemas (Rohini) Mamandur", "Seven Screen's Cinemas"):
             self.assertEqual(watch.tier(name), 3, name)
 
-    def test_history_for_the_sheet(self):
-        self.check({"a": show(True), "b": show()})
-        self.assertEqual(self.log(), [])
-        self.check({"a": show(), "b": show(True)})
-        self.assertEqual(sorted(self.log()), ["NO LONGER BOOKABLE", "OPENED"])
-        self.check({"a": show()})
-        self.check({"a": show()})
-        self.assertIn("REMOVED", self.log())
-        self.check({"a": show(True)}, minutes=60)
-        s = json.loads(self.state.read_text(encoding="utf-8"))
-        self.assertEqual(s["shows"]["a"]["times_opened"], 2)
-        self.assertTrue(s["shows"]["a"]["first_seen"])
-        self.assertEqual([e[0] for e in s["log"]], list(range(1, len(s["log"]) + 1)))
+    def test_sheet_gets_only_openings(self):
+        with mock.patch.object(watch, "QUIET_HOURS", 3):
+            self.check({"a": show(True), "b": show()})
+            self.assertEqual(self.log(), [])  # the starting list is not news
+            self.check({"a": show(), "b": show(True)})
+            self.assertEqual(self.log(), ["OPENED"])
+            self.check({"a": show(), "b": show(True), "c": show(), "d": show(True)})
+            self.assertEqual(sorted(self.log()), ["NEW SHOW, OPEN", "NEW SHOW, not bookable yet", "OPENED"])
+            for _ in range(4):  # sold out, removed, nothing new
+                self.check({"a": show(), "c": show()})
+            self.assertEqual(len(self.log()), 3)
+            s = json.loads(self.state.read_text(encoding="utf-8"))
+            self.assertEqual([e["n"] for e in s["log"]], [1, 2, 3])
+
+    def test_flapping_show_is_not_repeated_in_the_sheet(self):
+        with mock.patch.object(watch, "QUIET_HOURS", 3):
+            self.check({}, {"r": show(False, O, "Sangam Cinemas", 0)})
+            for _ in range(4):
+                self.check({}, {"r": show(True, O, "Sangam Cinemas", 2)})
+                self.check({}, {"r": show(False, O, "Sangam Cinemas", 0)})
+            self.assertEqual(self.log(), ["OPENED"])
+            self.check({}, {"r": show(True, O, "Sangam Cinemas", 2)}, minutes=180)
+            self.assertEqual(self.log(), ["OPENED", "OPENED"])
 
     def log(self):
-        return [e[2] for e in json.loads(self.state.read_text(encoding="utf-8"))["log"]]
+        return [e["what"] for e in json.loads(self.state.read_text(encoding="utf-8"))["log"]]
 
     def test_swap_with_same_count_still_alerts(self):
         self.check({"a": show(), "b": show()})
@@ -378,9 +388,11 @@ class Cloud(unittest.TestCase):
             self.assertEqual(len(json.loads(self.db[cloud.KEY])["log"]), 1)
             sent = []
             with mock.patch.object(sheet.urllib.request, "urlopen", lambda r, **k: sent.append(json.loads(r.data)) or reply({"ok": True})):
-                self.assertIn("sheet: written", self.go({"a": show(True)})[1])
+                self.assertIn("1 row(s) added", self.go({"a": show(True)})[1])
+                self.assertIn("0 row(s) added", self.go({"a": show(True)})[1])
+            self.assertEqual(len(sent), 1)  # nothing opened: the sheet is not touched
             self.assertEqual(len(self.sent), n)
-            self.assertEqual(sent[0]["log"][0][2], "OPENED")
+            self.assertEqual(sent[0]["rows"][0]["cells"][1], "OPENED")
             self.assertEqual(json.loads(self.db[cloud.KEY])["log"], [])
 
     def test_sheet_replies(self):
@@ -391,20 +403,26 @@ class Cloud(unittest.TestCase):
             for answer, word in ((reply({"ok": False, "why": "secret"}), "secret not accepted"), (html, "Anyone"),
                                  (reply({"ok": False}), "failed"), (reply([1]), "failed")):
                 with mock.patch.object(sheet.urllib.request, "urlopen", return_value=answer):
-                    self.assertIn(word, sheet.push({"shows": {}}))
+                    self.assertIn(word, sheet.push({"log": [self.EVENT]}))
         with mock.patch.dict("os.environ", {**env, "SHEET_URL": "https://evil.example/"}):
-            self.assertIn("incomplete", sheet.push({"shows": {}}))
+            self.assertIn("incomplete", sheet.push({"log": [self.EVENT]}))
 
-    def test_sheet_layout_and_no_formulas(self):
-        shows = {"a": show(True), "b": show(), "c": show(True, cinema="=HYPERLINK(1)"), "o": show(True, O, "Sangam Cinemas", 50)}
-        data = sheet.payload({"shows": shows, "log": [[1, "x", "OPENED", "Top", "=EVIL()", "y", ""]]}, "s")
-        pvr = data["tabs"]["PVR-INOX"]
-        self.assertEqual([r["kind"] for r in pvr], ["day", "open1", "open", "closed"])
-        self.assertIn("3 shows, 2 open", pvr[0]["cells"][0])
-        self.assertTrue(all(len(r["cells"]) == len(sheet.HEADER) for r in pvr))
-        self.assertEqual(len(data["tabs"]["Non-PVR"]), 2)
-        everything = [c for r in pvr for c in r["cells"]] + data["log"][0][1:]
-        self.assertFalse([c for c in everything if c.startswith("=")])
+    EVENT = {"n": 1, "when": "x", "what": "OPENED", "bookable": True, **{k: v for k, v in show(True).items() if k not in ("seats", "bookable")}}
+
+    def test_sheet_connection_check_adds_nothing(self):
+        env = {"SHEET_URL": "https://script.google.com/macros/s/x/exec", "SHEET_SECRET": "SECRET"}
+        sent = []
+        with mock.patch.dict("os.environ", env), mock.patch.object(
+                sheet.urllib.request, "urlopen", lambda r, **k: sent.append(json.loads(r.data)) or reply({"ok": True})):
+            self.assertEqual(cloud.check(sheet_test=True)[0], 200)
+        self.assertEqual(sent[0]["rows"], [])
+
+    def test_sheet_rows_and_no_formulas(self):
+        data = sheet.payload({"log": [self.EVENT, {**self.EVENT, "n": 2, "source": O, "cinema": "=HYPERLINK(1)", "format": "+x"}]}, "s")
+        a, b = data["rows"]
+        self.assertEqual((a["tab"], a["tier"], b["tab"], b["tier"]), ("PVR-INOX", 1, "Non-PVR", 3))
+        self.assertTrue(all(len(r["cells"]) == len(sheet.HEADER) for r in (a, b)))
+        self.assertFalse([c for c in a["cells"] + b["cells"] if c.startswith(("=", "+"))])
 
     def test_second_check_waits(self):
         self.db[cloud.LOCK] = "1"

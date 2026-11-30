@@ -1,5 +1,6 @@
 // Paste into your Google Sheet: Extensions > Apps Script. Put your own secret in the next line, only there.
 const SECRET = 'PUT-YOUR-SHEET_SECRET-HERE';
+const LAYOUT = '2'; // a tab with an older layout is cleared once
 
 function doPost(e) {
   const lock = LockService.getScriptLock();
@@ -8,8 +9,17 @@ function doPost(e) {
     const data = JSON.parse(e.postData.contents);
     if (SECRET.indexOf('PUT-YOUR') === 0 || data.secret !== SECRET) return answer({ ok: false, why: 'secret' });
     const book = SpreadsheetApp.getActive();
-    Object.keys(data.tabs).forEach(function (name) { writeTab(book, name, data.updated, data.header, data.tabs[name]); });
-    appendLog(book, data.log);
+    const store = PropertiesService.getScriptProperties();
+    ['PVR-INOX', 'Non-PVR'].forEach(function (name) { prepare(book, store, name, data.header); });
+    // Every row has a rising number, so a repeated delivery is never written twice.
+    const last = Number(store.getProperty('lastEvent') || 0);
+    const fresh = data.rows.filter(function (r) { return r.n > last; });
+    if (fresh.length) {
+      ['PVR-INOX', 'Non-PVR'].forEach(function (name) {
+        addOnTop(book.getSheetByName(name), fresh.filter(function (r) { return r.tab === name; }));
+      });
+      store.setProperty('lastEvent', String(fresh[fresh.length - 1].n));
+    }
     return answer({ ok: true });
   } catch (err) {
     return answer({ ok: false, why: 'error' });
@@ -22,41 +32,26 @@ function answer(data) {
   return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
 }
 
-function writeTab(book, name, updated, header, rows) {
-  const sheet = book.getSheetByName(name) || book.insertSheet(name);
-  const width = header.length;
-  const blank = new Array(width).fill('');
-  const top = blank.slice();
-  top[0] = updated;
-  const values = [top, header].concat(rows.map(function (r) { return r.cells; }));
-  const colours = { day: '#cfe2f3', open1: '#ffe599', open: '#b6d7a8', closed: '#ffffff' }; // gold = top cinema, open
-  const fills = [blank.map(function () { return '#eeeeee'; }), blank.map(function () { return '#434343'; })]
-    .concat(rows.map(function (r) { return blank.map(function () { return colours[r.kind]; }); }));
-  const weights = [blank.map(function () { return 'bold'; }), blank.map(function () { return 'bold'; })]
-    .concat(rows.map(function (r) { return blank.map(function () { return r.kind === 'closed' ? 'normal' : 'bold'; }); }));
-  const inks = values.map(function (v, i) {
-    return blank.map(function () { return i === 1 ? '#ffffff' : i > 1 && rows[i - 2].kind === 'closed' ? '#888888' : '#000000'; });
-  });
+function prepare(book, store, name, header) {
+  const key = 'layout ' + name;
+  let sheet = book.getSheetByName(name);
+  if (sheet && store.getProperty(key) === LAYOUT) return;
+  if (!sheet) sheet = book.insertSheet(name);
   sheet.clear();
-  sheet.getRange(1, 1, values.length, width).setNumberFormat('@').setValues(values)
-    .setBackgrounds(fills).setFontWeights(weights).setFontColors(inks);
-  sheet.setFrozenRows(2);
+  sheet.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold').setBackground('#434343').setFontColor('#ffffff');
+  sheet.setFrozenRows(1);
+  store.setProperty(key, LAYOUT);
 }
 
-// Every event has a rising number, so a repeated delivery is never written twice.
-function appendLog(book, events) {
-  const store = PropertiesService.getScriptProperties();
-  const last = Number(store.getProperty('lastEvent') || 0);
-  const fresh = events.filter(function (e) { return Number(e[0]) > last; });
-  let sheet = book.getSheetByName('Log');
-  if (!sheet) {
-    sheet = book.insertSheet('Log');
-    sheet.appendRow(['When', 'What', 'Tier', 'Cinema', 'Show', 'Seats']);
-    sheet.getRange(1, 1, 1, 6).setFontWeight('bold');
-    sheet.setFrozenRows(1);
-  }
-  if (!fresh.length) return;
-  const rows = fresh.map(function (e) { return e.slice(1); });
-  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 6).setNumberFormat('@').setValues(rows);
-  store.setProperty('lastEvent', String(fresh[fresh.length - 1][0]));
+// Newest first: the new rows go right under the heading and push the older ones down.
+function addOnTop(sheet, rows) {
+  if (!rows.length) return;
+  const newest = rows.slice().reverse();
+  const width = newest[0].cells.length;
+  const colours = { 1: '#ffe599', 2: '#b6d7a8', 3: '#ffffff' }; // gold = top cinema, green = good
+  sheet.insertRowsAfter(1, newest.length);
+  sheet.getRange(2, 1, newest.length, width).setNumberFormat('@')
+    .setValues(newest.map(function (r) { return r.cells; }))
+    .setBackgrounds(newest.map(function (r) { return r.cells.map(function () { return colours[r.tier]; }); }))
+    .setFontWeight('normal').setFontColor('#000000');
 }

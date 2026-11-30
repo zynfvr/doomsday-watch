@@ -39,11 +39,14 @@ def allowed(header):
     return bool(secret) and hmac.compare_digest((header or "").encode(), f"Bearer {secret}".encode())
 
 
-def check(test=False):
+def check(test=False, sheet_test=False):
     """Return (HTTP status, short text). The text never holds secrets."""
     if test:
         watch.send(watch.sample())
         return 200, "test sent"
+    if sheet_test:  # reaches the sheet but adds no row and sends no WhatsApp
+        problem = sheet.push({}, connection_only=True) if sheet.on() else "not set up"
+        return (500, f"sheet: {problem}") if problem else (200, "sheet connection works")
     if watch.over():
         return 200, "finished: the last date has passed"
     if redis("SET", LOCK, "1", "NX", "EX", "240") is None:
@@ -53,11 +56,12 @@ def check(test=False):
         if texts:
             watch.send("\n".join(texts))  # if this fails the old state stays, so the next check tries again
         redis("SET", KEY, json.dumps(state))  # before the sheet: a sheet problem must never repeat an alert
+        rows = len(state["log"])
         problem = sheet.push(state)
-        if sheet.on() and not problem:
-            redis("SET", KEY, json.dumps(state))  # the log was written, so it is empty now
+        if rows and not state["log"]:
+            redis("SET", KEY, json.dumps(state))  # the rows were written, so the list is empty now
         return 200, (f"ok: {len(texts)} alert(s) sent, failing: {[n for n, f in state['fails'].items() if f] or 'none'}, "
-                     f"sheet: {problem or ('written' if sheet.on() else 'not set up')}")
+                     f"sheet: {problem or (f'{rows} row(s) added' if sheet.on() else 'not set up')}")
     finally:
         redis("DEL", LOCK)
 
@@ -67,7 +71,8 @@ class handler(BaseHTTPRequestHandler):
         if not allowed(self.headers.get("Authorization")):
             return self.reply(401, "unauthorised")
         try:
-            status, text = check("test" in parse_qs(urlparse(self.path).query, keep_blank_values=True))
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            status, text = check("test" in query, "sheet" in query)
         except SystemExit as e:  # written by us, holds no secrets
             status, text = 500, str(e)
         except Exception as e:

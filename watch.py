@@ -371,33 +371,27 @@ def hold(keys, shows, prev, pending=False):
 
 
 def history(state, prev, shows, first):
-    """Keep each show's dates for the sheet and list what happened, whether or not it is worth a WhatsApp.
-    Returns (events not yet written to the sheet, last event number)."""
+    """Openings for the sheet, whether or not they are worth a WhatsApp: shows newly listed and shows that
+    became bookable. The same show is not listed again within QUIET_HOURS, so a seat held and released
+    does not fill the sheet. Returns (events not yet written, last event number)."""
     log, seq = list(state.get("log", [])), state.get("seq", 0)
-    when = dt.datetime.now(IST).strftime("%d %b %I:%M %p")
-
-    def add(what, s):
-        nonlocal seq
-        seq += 1
-        log.append([seq, when, what, {1: "Top", 2: "Good", 3: "Other"}[tier(s["cinema"])], short(s["cinema"]),
-                    f"{day(s['date'])} {s['time']} {s['lang']}", s["note"] if s["seats"] is not None and s["bookable"] else ""])
-
-    for k, s in shows.items():
+    when, stamp = dt.datetime.now(IST).strftime("%d %b %I:%M %p"), int(time.time())
+    # worst cinema first: the newest event lands on top, so the best one of a check ends up highest
+    for k, s in sorted(shows.items(), key=lambda x: (-tier(x[1]["cinema"]), x[1]["date"], x[1]["cinema"])):
         old = prev.get(k)
-        s["first_seen"] = (old or {}).get("first_seen", when)
-        s["last_opened"], s["times_opened"] = (old or {}).get("last_opened", ""), (old or {}).get("times_opened", 0)
-        was = bool(old and old["bookable"])
-        if s["bookable"] and not was:
-            s["last_opened"], s["times_opened"] = when, s["times_opened"] + 1
+        s["logged_at"] = (old or {}).get("logged_at", 0)
         if s["source"] in first:
             continue  # the starting list is not news
         if old is None:
-            add("NEW SHOW, OPEN" if s["bookable"] else "NEW SHOW", s)
-        elif s["bookable"] != was:
-            add("OPENED" if s["bookable"] else "NO LONGER BOOKABLE", s)
-    for k, s in prev.items():
-        if k not in shows:
-            add("REMOVED", s)
+            what = "NEW SHOW, OPEN" if s["bookable"] else "NEW SHOW, not bookable yet"
+        elif s["bookable"] and not old["bookable"] and stamp - s["logged_at"] >= QUIET_HOURS * 3600:
+            what = "OPENED"
+        else:
+            continue
+        seq += 1
+        s["logged_at"] = stamp
+        log.append({"n": seq, "when": when, "what": what,
+                    **{f: s[f] for f in ("source", "date", "cinema", "time", "lang", "format", "bookable", "note")}})
     return log[-500:], seq
 
 
