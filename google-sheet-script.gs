@@ -1,5 +1,6 @@
 // Paste into your Google Sheet: Extensions > Apps Script. Put your own secret in the next line, only there.
 const SECRET = 'PUT-YOUR-SHEET_SECRET-HERE';
+const SEND_TO = ''; // the email to alert, only filled in inside Google; empty = the sheet's owner
 const LAYOUT = '2'; // a tab with an older layout is cleared once
 
 function doPost(e) {
@@ -70,7 +71,7 @@ function notify(rows, link) {
   const lines = open.map(function (r) {
     return r.cells[4] + ' | ' + r.cells[2] + ' ' + r.cells[3] + ' | ' + r.cells[8] + ' | ' + r.cells[9];
   });
-  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), ('DOOMSDAY OPEN: ' + names.join(', ')).slice(0, 200),
+  MailApp.sendEmail(SEND_TO || Session.getEffectiveUser().getEmail(), ('DOOMSDAY OPEN: ' + names.join(', ')).slice(0, 200),
     lines.concat(['', 'Sheet: ' + link]).join(String.fromCharCode(10)));
 }
 
