@@ -1,6 +1,6 @@
 // Paste into your Google Sheet: Extensions > Apps Script. Put your own secret in the next line, only there.
 const SECRET = 'PUT-YOUR-SHEET_SECRET-HERE';
-const SEND_TO = ''; // the email to alert, only filled in inside Google; empty = the sheet's owner
+const TAG = ''; // the Google account to tag, only filled in inside Google
 const LAYOUT = '2'; // a tab with an older layout is cleared once
 
 function doPost(e) {
@@ -20,7 +20,7 @@ function doPost(e) {
         addOnTop(book.getSheetByName(name), fresh.filter(function (r) { return r.tab === name; }));
       });
       store.setProperty('lastEvent', String(fresh[fresh.length - 1].n));
-      try { notify(fresh, book.getUrl()); } catch (err) { console.log('email failed'); } // never blocks the sheet
+      try { notify(fresh); } catch (err) { console.log('tag failed: ' + err.message); } // never blocks the sheet
     }
     return answer({ ok: true });
   } catch (err) {
@@ -58,8 +58,8 @@ function addOnTop(sheet, rows) {
     .setFontWeight('normal').setFontColor('#000000');
 }
 
-// Emails me, so the Gmail app pops up on my phone. Skips shows with under 10 seats or not bookable yet.
-function notify(rows, link) {
+// Comments on the sheet and tags my other account. Needs Services > Drive API. Skips shows with under 10 seats or not bookable yet.
+function notify(rows) {
   const open = rows.filter(function (r) {
     const seats = String(r.cells[8]).match(/^[0-9]+/);
     return r.cells[1].indexOf('not bookable') < 0 && (!seats || Number(seats[0]) >= 10);
@@ -68,14 +68,13 @@ function notify(rows, link) {
   const counts = {};
   open.forEach(function (r) { counts[r.cells[4]] = (counts[r.cells[4]] || 0) + 1; });
   const names = Object.keys(counts).map(function (n) { return n + ' (' + counts[n] + ')'; });
-  const lines = open.map(function (r) {
-    return r.cells[4] + ' | ' + r.cells[2] + ' ' + r.cells[3] + ' | ' + r.cells[8] + ' | ' + r.cells[9];
-  });
-  MailApp.sendEmail(SEND_TO || Session.getEffectiveUser().getEmail(), ('DOOMSDAY OPEN: ' + names.join(', ')).slice(0, 200),
-    lines.concat(['', 'Sheet: ' + link]).join(String.fromCharCode(10)));
+  const text = ('+' + TAG + ' DOOMSDAY OPEN: ' + names.join(', ') + ' | ' + open.slice(0, 6).map(function (r) {
+    return r.cells[4] + ' ' + r.cells[2] + ' ' + r.cells[3];
+  }).join(' | ')).slice(0, 1500);
+  Drive.Comments.create({ content: text }, SpreadsheetApp.getActive().getId(), { fields: 'id' });
 }
 
-// Run this once by hand: it asks for the email permission and sends a test.
-function testEmail() {
-  notify([{ tier: 1, cells: ['', 'TEST', 'Thu 17 Dec', '04:50 PM', 'TEST ONLY Cinema', 'Top', 'English', '', '99 of 100 seats', ''] }], '');
+// Run this once by hand: it asks for permission and leaves a test comment.
+function testTag() {
+  notify([{ tier: 1, cells: ['', 'TEST', 'Thu 17 Dec', '04:50 PM', 'TEST ONLY Cinema', 'Top', 'English', '', '99 of 100 seats', ''] }]);
 }
