@@ -19,6 +19,7 @@ function doPost(e) {
         addOnTop(book.getSheetByName(name), fresh.filter(function (r) { return r.tab === name; }));
       });
       store.setProperty('lastEvent', String(fresh[fresh.length - 1].n));
+      try { notify(fresh, book.getUrl()); } catch (err) { console.log('email failed'); } // never blocks the sheet
     }
     return answer({ ok: true });
   } catch (err) {
@@ -54,4 +55,26 @@ function addOnTop(sheet, rows) {
     .setValues(newest.map(function (r) { return r.cells; }))
     .setBackgrounds(newest.map(function (r) { return r.cells.map(function () { return colours[r.tier]; }); }))
     .setFontWeight('normal').setFontColor('#000000');
+}
+
+// Emails me, so the Gmail app pops up on my phone. Skips shows with under 10 seats or not bookable yet.
+function notify(rows, link) {
+  const open = rows.filter(function (r) {
+    const seats = String(r.cells[8]).match(/^[0-9]+/);
+    return r.cells[1].indexOf('not bookable') < 0 && (!seats || Number(seats[0]) >= 10);
+  }).sort(function (a, b) { return a.tier - b.tier; });
+  if (!open.length) return;
+  const counts = {};
+  open.forEach(function (r) { counts[r.cells[4]] = (counts[r.cells[4]] || 0) + 1; });
+  const names = Object.keys(counts).map(function (n) { return n + ' (' + counts[n] + ')'; });
+  const lines = open.map(function (r) {
+    return r.cells[4] + ' | ' + r.cells[2] + ' ' + r.cells[3] + ' | ' + r.cells[8] + ' | ' + r.cells[9];
+  });
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), ('DOOMSDAY OPEN: ' + names.join(', ')).slice(0, 200),
+    lines.concat(['', 'Sheet: ' + link]).join(String.fromCharCode(10)));
+}
+
+// Run this once by hand: it asks for the email permission and sends a test.
+function testEmail() {
+  notify([{ tier: 1, cells: ['', 'TEST', 'Thu 17 Dec', '04:50 PM', 'TEST ONLY Cinema', 'Top', 'English', '', '99 of 100 seats', ''] }], '');
 }
