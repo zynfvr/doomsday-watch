@@ -71,6 +71,12 @@ function notify(rows) {
   const text = ('+' + TAG + ' DOOMSDAY OPEN: ' + names.join(', ') + ' | ' + open.slice(0, 6).map(function (r) {
     return r.cells[4] + ' ' + r.cells[2] + ' ' + r.cells[3];
   }).join(' | ')).slice(0, 1500);
+  const people = TAG.split(' ').map(function (x) { return x.replace('+', ''); }).filter(function (x) { return x.indexOf('@') > 0; });
+  try { // email first: it usually reaches the phone before a Drive comment does
+    MailApp.sendEmail(people.join(','), ('DOOMSDAY OPEN: ' + names.join(', ')).slice(0, 200), open.map(function (r) {
+      return r.cells[4] + ' | ' + r.cells[2] + ' ' + r.cells[3] + ' | ' + r.cells[8] + ' | ' + r.cells[9];
+    }).join(String.fromCharCode(10)));
+  } catch (err) { console.log('email failed: ' + err.message); }
   Drive.Comments.create({ content: text }, SpreadsheetApp.getActive().getId(), { fields: 'id' });
 }
 
