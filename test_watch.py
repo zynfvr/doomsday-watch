@@ -123,6 +123,38 @@ class Watch(unittest.TestCase):
             self.assertEqual(len(self.check({"a": show()}, {"r": show(True, O, "Rohini Silver Screens", 90)})), 1)
             self.assertEqual(len(self.check({"a": show(True)}, {"r": show(True, O, "Rohini Silver Screens", 90)})), 1)
 
+    def test_pvr_seat_maps_decide_what_is_open(self):
+        def seat(st):
+            return {"b": "x", "s": st}
+        layouts = {"ok": {"result": "success", "output": {"rows": [{"t": "area", "s": []}, {"s": [seat(1), seat(2), seat(1), {"b": None, "s": 0}]}]}},
+                   "gone": {"result": "error", "msg": "Sorry, seats are no longer available."},
+                   "full": {"result": "success", "output": {"rows": [{"s": [seat(2), seat(2)]}]}}}
+        listing = {"movieCinemaSessions": [{"cinema": {"theatreId": "1", "name": "PVR Sathyam"}, "sessions": [
+            {"sessionId": n, "showTime": "06:00 AM", "showDate": "2026-12-17", "language": "English", "status": st, "encrypted": e}
+            for n, st, e in ((1, 1, "ok"), (2, 2, "gone"), (3, 1, "full"), (4, 0, "grey"), (5, 2, "broken"))]}]}
+        asked = []
+
+        def post(endpoint, body):
+            return {"mv": []} if endpoint == "nowshowing" else listing if body["dated"] == "2026-12-17" else {"movieCinemaSessions": []}
+
+        def opened(req, **k):
+            e = json.loads(req.data)["encrypted"]
+            asked.append(e)
+            if e == "broken":
+                raise OSError("down")
+            return reply(layouts[e])
+
+        with mock.patch.object(watch, "post", post), mock.patch.object(watch.urllib.request, "urlopen", opened), \
+                mock.patch.object(watch.time, "sleep", lambda s: None):
+            shows = watch.fetch_pvr()
+        got = {k.split("pvr-1-")[1]: (v["bookable"], v["seats"], v["note"]) for k, v in shows.items()}
+        self.assertEqual(sorted(asked), ["broken", "full", "gone", "ok"])  # never the grey one
+        self.assertEqual(got["1"], (True, 2, "2 of 3 seats"))
+        self.assertEqual(got["2"], (False, 0, "listed, but no seats"))
+        self.assertEqual(got["3"], (False, 0, "0 of 2 seats"))
+        self.assertEqual(got["4"][:2], (False, None))
+        self.assertEqual(got["5"], (True, None, "Filling fast"))  # map unreadable: trust the listing
+
     def test_tiers_match_the_real_names(self):
         for name in ("PVR Sathyam Royapettah Chennai", "PVR VR Chennai Anna Nagar", "PVR Palazzo-The Nexus Vijaya Mall",
                      "INOX Luxe Phoenix Market City, Velachery (formerly Jazz Cinemas)Chennai", "PVR AEROHUB Chennai",

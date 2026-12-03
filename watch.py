@@ -41,6 +41,8 @@ DISTRICT = "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-ch
 DISTRICT_NAME = "Other cinemas"
 PVR_NAMES = ("PVR", "INOX", "HDFC MILLENNIA PVR")  # read from PVR itself, so skipped on District
 API = "https://api3.pvrcinemas.com/api/v1/booking/content/"
+SEATS = "https://api3.pvrcinemas.com/api/v1/booking/ticketing/seatlayout"  # read only: holding seats is a different call
+SEAT_DATES = ["2026-12-17"]  # PVR shows whose seat map is opened, when the listing does not grey them out
 LINK = f"https://www.pvrcinemas.com/moviesessions/{CITY}/AVENGERS-DOOMSDAY/{MOVIE_ID}"
 STATE = Path(__file__).with_name("state.json")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -87,6 +89,22 @@ def walk(node):
             yield from walk(v)
 
 
+def seat_count(date, encrypted):
+    """(free, total) from the show's seat map, the one the site shows before you pick seats. (0, 0) when
+    PVR says nothing can be booked. None when the map could not be read: then the listing decides."""
+    body = json.dumps({"dated": date, "encrypted": encrypted, "onPage": False, "layoutType": "NEW"}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(SEATS, body, HEADERS), timeout=20) as res:
+            data = json.load(res)
+    except (OSError, ValueError):
+        return None
+    if data.get("result") != "success":
+        return (0, 0) if "no longer available" in str(data.get("msg", "")).lower() else None
+    seats = [x for row in (data.get("output") or {}).get("rows") or [] if row.get("t") != "area"
+             for x in row.get("s") or [] if x.get("b")]  # s: 1 = free, 2 = taken
+    return sum(x.get("s") == 1 for x in seats), len(seats)
+
+
 def movie_ids():
     """PVR can list the film more than once, so match by name."""
     try:
@@ -113,6 +131,11 @@ def fetch_pvr():
                         continue
                     if LANGUAGES and s.get("language") not in LANGUAGES:
                         continue
+                    status = int(s.get("status", -1))
+                    seats = None
+                    if date in SEAT_DATES and status in BOOKABLE and s.get("encrypted"):
+                        seats = seat_count(date, s["encrypted"])
+                        time.sleep(0.5)
                     shows[f"pvr-{cinema['theatreId']}-{s['sessionId']}"] = {
                         "source": "PVR/INOX",
                         "date": date,
@@ -120,9 +143,10 @@ def fetch_pvr():
                         "time": s["showTime"],
                         "lang": s.get("language") or "",
                         "format": s.get("movieFormat") or "",
-                        "bookable": int(s.get("status", -1)) in BOOKABLE,
-                        "note": BOOKABLE.get(int(s.get("status", -1)), ""),
-                        "seats": None,
+                        "bookable": status in BOOKABLE and (seats is None or seats[0] > 0),
+                        "note": (f"{seats[0]} of {seats[1]} seats" if seats and seats[1] else "listed, but no seats")
+                        if seats else BOOKABLE.get(status, ""),
+                        "seats": seats[0] if seats else None,
                     }
             time.sleep(1)
     if not shows:
