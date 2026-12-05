@@ -385,8 +385,9 @@ class Cloud(unittest.TestCase):
             return "OK"
         return self.db.pop(key, None) if cmd == "DEL" else self.db.get(key)
 
-    def go(self, shows, send=None):
-        with mock.patch.object(watch, "QUIET_HOURS", 0), mock.patch.object(cloud, "redis", self.redis), mock.patch.object(watch, "over", lambda: False), \
+    def go(self, shows, send=None, whatsapp="k"):
+        with mock.patch.dict("os.environ", {"INOUT_KEY": whatsapp}), \
+                mock.patch.object(watch, "QUIET_HOURS", 0), mock.patch.object(cloud, "redis", self.redis), mock.patch.object(watch, "over", lambda: False), \
                 mock.patch.object(watch, "fetch_all", lambda: (json.loads(json.dumps(shows)), {})), \
                 mock.patch.object(watch, "send", send or self.sent.append), contextlib.redirect_stdout(io.StringIO()):
             return cloud.check()
@@ -399,13 +400,26 @@ class Cloud(unittest.TestCase):
         self.go({"a": show(True)})
         self.assertEqual(len(self.sent), n)
 
-    def test_failed_send_keeps_old_state_and_frees_lock(self):
+    def test_failed_whatsapp_is_reported_not_retried_and_sheet_still_written(self):
         self.go({"a": show()})
-        with self.assertRaises(SystemExit):
-            self.go({"a": show(True)}, send=mock.Mock(side_effect=SystemExit("x")))
+        pushed = []
+        with mock.patch.object(sheet, "push", lambda state, **k: pushed.append(len(state["log"])) or None):
+            status, text = self.go({"a": show(True)}, send=mock.Mock(side_effect=SystemExit("InOut.bot answered but did not send the message.")))
+        self.assertEqual(status, 200)
+        self.assertIn("whatsapp: FAILED, not retried: InOut.bot answered", text)
+        self.assertEqual(pushed, [1])  # the opening still reached the sheet (and its email)
         self.assertNotIn(cloud.LOCK, self.db)
-        self.go({"a": show(True)})
-        self.assertIn("Now bookable", self.sent[-1])
+        n = len(self.sent)
+        self.assertIn("whatsapp: none to send", self.go({"a": show(True)})[1])
+        self.assertEqual(len(self.sent), n)
+
+    def test_whatsapp_can_be_switched_off(self):
+        self.go({"a": show()})
+        n = len(self.sent)
+        self.assertIn("whatsapp: off", self.go({"a": show(True)}, whatsapp="")[1])
+        with mock.patch.dict("os.environ", {"WHATSAPP": "off"}):
+            self.assertIn("whatsapp: off", self.go({"a": show(True), "b": show(True)})[1])
+        self.assertEqual(len(self.sent), n)
 
     def test_sheet_trouble_never_repeats_an_alert_and_keeps_the_log(self):
         env = {"SHEET_URL": "https://script.google.com/macros/s/x/exec", "SHEET_SECRET": "SECRET"}
