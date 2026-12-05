@@ -24,6 +24,7 @@ LANGUAGES = ["English"]  # [] = all
 CINEMAS = []  # [] = all in Chennai, or parts of names, e.g. ["Palazzo", "Sathyam"]
 
 BOOKABLE = {1: "Available", 2: "Filling fast"}
+OPENABLE = {1, 2, 3}  # green, yellow, red (Housefull) can all be opened on the site; grey cannot
 GONE_AFTER = 2  # checks in a row a show must be missing before it counts as removed
 # Handpicked 2026-11-30. Parts of cinema names, lower case.
 TOP = ("sathyam", "pvr vr", "inox luxe", "palazzo", "escape", "aerohub", "marina mall",
@@ -125,7 +126,7 @@ def fetch_pvr():
                         continue
                     status = int(s.get("status", -1))
                     seats = None
-                    if date in SEAT_DATES and status in BOOKABLE and s.get("encrypted"):
+                    if date in SEAT_DATES and status in OPENABLE and s.get("encrypted"):
                         seats = seat_count(date, s["encrypted"])
                         time.sleep(0.5)
                     shows[f"pvr-{cinema['theatreId']}-{s['sessionId']}"] = {
@@ -135,7 +136,7 @@ def fetch_pvr():
                         "time": s["showTime"],
                         "lang": s.get("language") or "",
                         "format": s.get("movieFormat") or "",
-                        "bookable": status in BOOKABLE and (seats is None or seats[0] > 0),
+                        "bookable": seats[0] > 0 if seats else status in BOOKABLE,  # the seat map beats the colour
                         "note": (f"{seats[0]} of {seats[1]} seats" if seats and seats[1] else "listed, but no seats")
                         if seats else BOOKABLE.get(status, ""),
                         "seats": seats[0] if seats else None,

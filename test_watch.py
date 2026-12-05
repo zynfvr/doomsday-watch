@@ -94,7 +94,8 @@ class Runs(unittest.TestCase):
                    "full": {"result": "success", "output": {"rows": [{"s": [seat(2), seat(2)]}]}}}
         listing = {"movieCinemaSessions": [{"cinema": {"theatreId": "1", "name": "PVR Sathyam"}, "sessions": [
             {"sessionId": n, "showTime": "06:00 AM", "showDate": "2026-12-17", "language": "English", "status": st, "encrypted": e}
-            for n, st, e in ((1, 1, "ok"), (2, 2, "gone"), (3, 1, "full"), (4, 0, "grey"), (5, 2, "broken"))]}]}
+            for n, st, e in ((1, 1, "ok"), (2, 2, "gone"), (3, 1, "full"), (4, 0, "grey"), (5, 2, "broken"),
+                             (6, 3, "ok"), (7, 3, "gone"), (8, 3, "broken"))]}]}
         asked = []
 
         def post(endpoint, body):
@@ -111,12 +112,15 @@ class Runs(unittest.TestCase):
                 mock.patch.object(watch.time, "sleep", lambda s: None):
             shows = watch.fetch_pvr()
         got = {k.split("pvr-1-")[1]: (v["bookable"], v["seats"], v["note"]) for k, v in shows.items()}
-        self.assertEqual(sorted(asked), ["broken", "full", "gone", "ok"])  # never the grey one
+        self.assertEqual(sorted(asked), ["broken", "broken", "full", "gone", "gone", "ok", "ok"])  # never the grey one
         self.assertEqual(got["1"], (True, 2, "2 of 3 seats"))
         self.assertEqual(got["2"], (False, 0, "listed, but no seats"))
         self.assertEqual(got["3"], (False, 0, "0 of 2 seats"))
         self.assertEqual(got["4"][:2], (False, None))
         self.assertEqual(got["5"], (True, None, "Filling fast"))  # map unreadable: trust the listing
+        self.assertEqual(got["6"][:2], (True, 2))  # red, but someone cancelled: open
+        self.assertEqual(got["7"][:2], (False, 0))
+        self.assertEqual(got["8"][:2], (False, None))  # red and map unreadable: not open
 
     def test_tiers_match_the_real_names(self):
         for name in ("PVR Sathyam Royapettah Chennai", "PVR VR Chennai Anna Nagar", "PVR Palazzo-The Nexus Vijaya Mall",
