@@ -58,11 +58,10 @@ function addOnTop(sheet, rows) {
     .setFontWeight('normal').setFontColor('#000000');
 }
 
-// Comments on the sheet and tags my other account. Needs Services > Drive API. Skips shows with under 10 seats or not bookable yet.
+// Emails and comments on every opening, any seat count. Needs Services > Drive API. Skips only shows not bookable yet.
 function notify(rows) {
   const open = rows.filter(function (r) {
-    const seats = String(r.cells[8]).match(/^[0-9]+/);
-    return r.cells[1].indexOf('not bookable') < 0 && (!seats || Number(seats[0]) >= 10);
+    return r.cells[1].indexOf('not bookable') < 0;
   }).sort(function (a, b) { return a.tier - b.tier; });
   if (!open.length) return;
   const counts = {};
